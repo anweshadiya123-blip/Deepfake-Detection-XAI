@@ -947,6 +947,8 @@ body {
 .dashboard-footer {
     display: flex;
     justify-content: center;
+    gap: 1rem;
+    flex-wrap: wrap;
     margin-top: 1rem;
     padding-top: 1rem;
     border-top: 1px solid var(--glass-border);

@@ -10,6 +10,7 @@ DeepGuard is a Flask web app that checks whether an image of a face is **real or
 - **Heatmaps for each region**: you can switch between the original image, global saliency and four detected facial regions (boundary, eyes, mouth, skin).
 - **Concept scores** for five forensic indicators: facial boundary seams, eyes, mouth, skin texture and lighting. Each is measured from the image's pixels and scored against authentic reference faces, and each is marked **AUTHENTIC**, **SUSPICIOUS** or **UNAVAILABLE**. The panel lists what was measured, what was not, and the indicator's held-out AUC.
 - **Concept leakage analysis**: locality faithfulness, the share of relevance that falls outside the detected face (spatial leakage), and a written assessment.
+- **SHAP and LIME explanations** of the same model and prediction, with a **side-by-side comparison page** (`/compare`) showing CBM + Grad-CAM, SHAP and LIME together. It includes a check that all three explain the same output, and agreement metrics between the methods.
 - **"What-if" sliders**: change concept scores and see the verdict of a logistic concept bottleneck, fitted on data, update straight away through the `/intervene` API.
 - **Training and evaluation scripts** with early stopping, mixed-precision training, confusion matrices and loss/accuracy plots.
 
@@ -18,7 +19,7 @@ DeepGuard is a Flask web app that checks whether an image of a face is **real or
 | Area | Tools |
 |------|-------|
 | Model | PyTorch, Hugging Face Transformers (`SiglipForImageClassification`) |
-| Explainability | Custom Grad-CAM (PyTorch hooks), OpenCV (YuNet face detector, image filters), NumPy |
+| Explainability | Custom Grad-CAM (PyTorch hooks), SHAP (Partition explainer), LIME (superpixels via scikit-image), OpenCV (YuNet face detector, image filters), NumPy |
 | Web app | Flask, Jinja2, HTML/CSS, vanilla JavaScript, Font Awesome |
 | Training and evaluation | scikit-learn (accuracy, F1, confusion matrix), Matplotlib, Seaborn |
 | Image handling | Pillow |
@@ -34,6 +35,8 @@ Deepfake detection system/
 ├── xai_engine.py           # Grad-CAM, concept results, leakage analysis, intervention logic
 ├── forensic_features.py    # Face/landmark detection and per-region forensic measurements
 ├── concept_calibration.py  # Scores measurements vs. authentic images; fits the bottleneck
+├── explainers.py           # SHAP and LIME on the shared model + method comparison
+├── test_explainers.py      # Tests for SHAP, LIME, CBM consistency and the comparison page
 ├── dataset1.py             # PyTorch Dataset that reads images from class-named folders
 ├── train2.py               # Fine-tuning script (saves best_checkpoint.pt and plots)
 ├── test_dataset.py         # Evaluates the model on the test split
@@ -42,10 +45,12 @@ Deepfake detection system/
 ├── testgpu.py              # Checks whether CUDA is available
 ├── requirements.txt
 ├── templates/
-│   └── intro.html          # Upload page and forensic dashboard
+│   ├── intro.html          # Upload page and forensic dashboard
+│   └── compare.html        # CBM vs SHAP vs LIME comparison page
 ├── static/
-│   ├── css/intro.css
+│   ├── css/intro.css, css/compare.css
 │   ├── js/intro.js         # Heatmap switcher and intervention sliders
+│   ├── js/compare.js       # Runs the three explainers and renders the comparison
 │   └── images/bg.png
 ├── plots/                  # Training/validation/test plots
 ├── models/
@@ -111,6 +116,7 @@ python train2.py        # fine-tune; saves best_checkpoint.pt and plots/*.png
 python test_dataset.py  # evaluate on Dataset/Test; prints accuracy/F1 and saves plots/test_confusion_matrix.png
 python concept_calibration.py  # rebuild models/concept_calibration.npz from Dataset/Validation and Dataset/Test
 pytest test_app_e2e.py  # end-to-end route tests (needs Dataset/Validation images)
+pytest test_explainers.py  # SHAP/LIME/CBM consistency and comparison page (needs Dataset/Test images)
 ```
 
 `concept_calibration.py` samples 2,000 images per class from `Dataset/Validation` to build the authentic reference distributions and fit the bottleneck. It then evaluates on 1,000 images per class from `Dataset/Test`. Rerun it whenever you change `forensic_features.py` or the dataset.
@@ -144,6 +150,18 @@ Training settings in `train2.py`: AdamW (learning rate 5e-5), batch size 32, up 
 - **Counterfactual intervention:** the sliders send concept scores to `/intervene`. There a logistic regression, fitted on the calibration set's concept scores, produces a simulated verdict. The neural network is not run again.
 
 > **Limitations:** the hand-crafted indicators are weak on this dataset. Held-out AUC on 1,906 Test images is about 0.51 (boundary), 0.55 (eyes), 0.63 (mouth), 0.56 (skin) and 0.50 (lighting), and the bottleneck reaches 58% accuracy. They are explanation aids that show measurable regional evidence. They are not independent detectors, and the classifier's verdict does not depend on them. The panel shows each indicator's AUC so this is visible to users.
+
+### SHAP and LIME comparison
+
+Open **Compare XAI** in the navbar, or click **Compare with SHAP & LIME** on a results page. All three methods use the **single model the app already loaded**: no second copy and no extra download.
+
+- **Same input:** SHAP and LIME perturb the exact 224×224 tensor the image processor produced, converted back to an image. Its prediction is checked against the model's own output.
+- **Same target:** all three explain evidence for the **FAKE** class. Grad-CAM shows positive FAKE relevance. SHAP and LIME explain FAKE log-odds, because the probability is often saturated near 100%. Each column shows the P(FAKE) it explains, with a check mark when it matches the model.
+- **SHAP:** `shap.Explainer` (Partition) with an OpenCV inpainting masker. Attributions add up exactly to *f(x) − f(all masked)*.
+- **LIME:** quickshift superpixels; hidden superpixels are filled with their mean colour; a weighted ridge model is fitted; the random seed is fixed.
+- **Agreement:** Spearman correlation and top-10% overlap (IoU) of the FAKE-positive maps on the 14×14 token grid, plus each method's share of evidence inside the detected face.
+- **Cost:** SHAP and LIME each take about 10–30 s on an RTX 3050 with 500 evaluations, and much longer on CPU. GPU memory peaks at about 0.95 GB, including the 0.35 GB model. A lock makes requests take turns on the shared model.
+- **Caveats:** both methods judge the model on masked images it never saw in training. SHAP's detail depends on the evaluation budget. LIME depends on the segmentation. Different methods often disagree, and the agreement table is there to show that.
 
 ## Further Reading
 

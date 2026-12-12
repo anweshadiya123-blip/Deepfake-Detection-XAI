@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DeepGuard - Compare CBM, SHAP &amp; LIME</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/intro.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/compare.css') }}">
+</head>
+
+<body style="background-image: url('{{ url_for('static', filename='images/bg.png') }}');">
+
+    <!-- Flash Messages -->
+    <div class="flash-container">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+        {% for category, message in messages %}
+        <div class="flash {{ category }}">{{ message }}</div>
+        {% endfor %}
+        {% endif %}
+        {% endwith %}
+    </div>
+
+    <!-- Navbar -->
+    <nav class="navbar">
+        <div class="logo">
+            <i class="fa-solid fa-shield-halved"></i>
+            DeepGuard <span class="badge-xai">XAI Forensic Edition</span>
+        </div>
+        <div class="nav-links">
+            <a href="{{ url_for('home') }}"><i class="fa-solid fa-house"></i> Home</a>
+            <a href="{{ url_for('compare') }}"><i class="fa-solid fa-table-columns"></i> Compare XAI</a>
+        </div>
+    </nav>
+
+    <main class="main-container compare-container">
+
+        {% if not image_id %}
+        <div class="hero-section">
+            <h1>Compare CBM, SHAP &amp; LIME</h1>
+            <p>Upload an image to explain one prediction from the <strong>same detection model</strong> in three ways: the concept bottleneck with Grad-CAM, <strong>SHAP</strong> (Shapley values over image regions) and <strong>LIME</strong> (a local linear model over superpixels).</p>
+        </div>
+
+        <div class="glass-panel upload-section">
+            <h3>Select Image to Explain</h3>
+            <form action="{{ url_for('compare') }}" method="POST" enctype="multipart/form-data">
+                <div class="file-upload-wrapper">
+                    <input type="file" name="imgfile" id="imgfile" required accept="image/*" onchange="showFileName()">
+                    <i class="fa-solid fa-cloud-arrow-up"></i>
+                    <div class="file-upload-text">Drag & drop or click to browse</div>
+                    <div class="file-name-display" id="fileNameDisplay"></div>
+                </div>
+                <button type="submit" class="btn-primary btn-submit">
+                    <i class="fa-solid fa-table-columns"></i> Open Comparison
+                </button>
+            </form>
+        </div>
+        {% else %}
+
+        <div class="glass-panel forensic-dashboard" id="compareRoot" data-image-id="{{ image_id }}">
+
+            <!-- Header: the single prediction all three methods explain -->
+            <div class="dashboard-header">
+                <div>
+                    <h2><i class="fa-solid fa-table-columns"></i> Explanation Comparison</h2>
+                    <p class="subtitle">One model, one input, one prediction: three explanation methods</p>
+                </div>
+                <div class="verdict-pill-container">
+                    <div class="result-badge" id="modelVerdict"><i class="fa-solid fa-spinner fa-spin"></i> …</div>
+                    <div class="confidence-tag" id="modelProb">P(FAKE) —</div>
+                </div>
+            </div>
+
+            <div class="compare-toolbar">
+                <img src="{{ orig_data_url }}" alt="Input image" class="compare-thumb">
+                <div class="compare-toolbar-text">
+                    <p><strong>Explained quantity:</strong> evidence for the <em>FAKE</em> class. Grad-CAM shows positive FAKE relevance. SHAP and LIME show FAKE log-odds: <span class="swatch swatch-fake"></span> red pushes towards FAKE and <span class="swatch swatch-real"></span> blue pushes towards REAL.</p>
+                    <label for="budgetSelect">SHAP/LIME model evaluations:</label>
+                    <select id="budgetSelect" class="compare-select">
+                        {% for name, n in budgets.items() %}
+                        <option value="{{ name }}" {{ 'selected' if name == 'standard' else '' }}>{{ name|capitalize }} ({{ n }})</option>
+                        {% endfor %}
+                    </select>
+                    <button type="button" class="btn-reset" id="runAllBtn" onclick="runAll()">
+                        <i class="fa-solid fa-play"></i> Run all three
+                    </button>
+                </div>
+            </div>
+
+            <!-- Three method columns -->
+            <div class="compare-grid">
+                {% for key, title, icon, caption in [
+                    ('cbm', 'CBM + Grad-CAM', 'fa-cubes-stacked', 'Existing method: concept bottleneck with token-level Grad-CAM'),
+                    ('shap', 'SHAP', 'fa-chart-simple', 'Partition explainer, inpainting masker'),
+                    ('lime', 'LIME', 'fa-puzzle-piece', 'Quickshift superpixels, local ridge model')] %}
+                <div class="dashboard-card compare-card" id="card-{{ key }}">
+                    <div class="card-header">
+                        <h3><i class="fa-solid {{ icon }}"></i> {{ title }}</h3>
+                        <span class="card-caption">{{ caption }}</span>
+                    </div>
+                    <div class="heatmap-display-container">
+                        <img id="img-{{ key }}" src="{{ orig_data_url }}" alt="{{ title }} explanation" class="heatmap-image compare-pending">
+                        <div class="compare-status" id="status-{{ key }}">Waiting…</div>
+                    </div>
+                    <div class="compare-stats" id="stats-{{ key }}"></div>
+                    <button type="button" class="btn-reset compare-run" onclick="runMethod('{{ key }}')">
+                        <i class="fa-solid fa-rotate-right"></i> Run {{ title }}
+                    </button>
+                </div>
+                {% endfor %}
+            </div>
+
+            <!-- Agreement between methods -->
+            <div class="dashboard-card compare-agreement">
+                <div class="card-header">
+                    <h3><i class="fa-solid fa-code-compare"></i> Method Agreement</h3>
+                    <span class="card-caption">FAKE-positive evidence compared on the model's 14×14 token grid</span>
+                </div>
+                <div id="agreementBody" class="compare-stats">Run at least two methods to compare them.</div>
+            </div>
+
+            <div class="dashboard-footer">
+                <a href="{{ url_for('compare') }}" class="btn-primary btn-restart">
+                    <i class="fa-solid fa-rotate-right"></i> Compare Another Image
+                </a>
+            </div>
+        </div>
+        {% endif %}
+    </main>
+
+    <script src="{{ url_for('static', filename='js/intro.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/compare.js') }}"></script>
+</body>
+
+</html>
