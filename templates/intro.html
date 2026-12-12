@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DeepGuard - Explainable AI Deepfake Detection</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/intro.css') }}">
+</head>
+
+<body style="background-image: url({{ url_for('static', filename='images/bg.png') }});">
+
+    <!-- Flash Messages -->
+    <div class="flash-container">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+        {% for category, message in messages %}
+        <div class="flash {{ category }}">{{ message }}</div>
+        {% endfor %}
+        {% endif %}
+        {% endwith %}
+    </div>
+
+    <!-- Navbar -->
+    <nav class="navbar">
+        <div class="logo">
+            <i class="fa-solid fa-shield-halved"></i>
+            DeepGuard <span class="badge-xai">XAI Forensic Edition</span>
+        </div>
+        <div class="nav-links">
+            <a href="{{ url_for('home') }}"><i class="fa-solid fa-house"></i> Home</a>
+            <a href="#aboutModal" onclick="document.getElementById('aboutModal').style.display='flex'"><i class="fa-solid fa-circle-info"></i> About XAI</a>
+        </div>
+    </nav>
+
+    <!-- Main Content -->
+    <main class="main-container">
+
+        {% if not prediction %}
+        <div class="hero-section">
+            <h1>AI-Powered Image Authentication</h1>
+            <p>Upload any image to detect deepfakes with interpretable forensics. Our system leverages <strong>Locality-Based Concept Bottleneck Models (LCBM)</strong> and <strong>Concept Leakage Analysis</strong> to ensure trustworthy, grounded explanations.</p>
+        </div>
+
+        <div class="glass-panel upload-section">
+            <!-- Upload Form View -->
+            <h3>Test Image for Deepfake</h3>
+            <form action="/predict" method="POST" enctype="multipart/form-data" id="uploadForm">
+                <div class="file-upload-wrapper">
+                    <input type="file" name="imgfile" id="imgfile" required accept="image/*" onchange="showFileName()">
+                    <i class="fa-solid fa-cloud-arrow-up"></i>
+                    <div class="file-upload-text">Drag & drop or click to browse</div>
+                    <div class="file-name-display" id="fileNameDisplay"></div>
+                </div>
+
+                <button type="submit" class="btn-primary btn-submit" id="submitBtn">
+                    <i class="fa-solid fa-microchip"></i> Run Forensic Analysis
+                </button>
+            </form>
+        </div>
+        {% else %}
+
+        <!-- EXPLAINABLE AI FORENSIC DASHBOARD -->
+        <div class="glass-panel forensic-dashboard">
+            
+            <!-- Dashboard Header -->
+            <div class="dashboard-header">
+                <div>
+                    <h2><i class="fa-solid fa-microscope"></i> Explainable Forensic Report</h2>
+                    <p class="subtitle">Locality-Based Concept Bottleneck (LCBM) & Leakage Diagnostics</p>
+                </div>
+                <div class="verdict-pill-container">
+                    {% if prediction == 'REAL' %}
+                    <div class="result-badge badge-real" id="mainVerdictBadge"><i class="fa-solid fa-check-circle"></i> REAL</div>
+                    {% else %}
+                    <div class="result-badge badge-fake" id="mainVerdictBadge"><i class="fa-solid fa-triangle-exclamation"></i> FAKE</div>
+                    {% endif %}
+                    <div class="confidence-tag" id="mainConfidenceTag">{{ confidence }}% Confidence</div>
+                </div>
+            </div>
+
+            <!-- Main Split Grid: Heatmap Studio & Concept Bottleneck -->
+            <div class="dashboard-grid">
+                
+                <!-- LEFT COLUMN: Multi-Layer Heatmap Studio -->
+                <div class="dashboard-card visual-studio-card">
+                    <div class="card-header">
+                        <h3><i class="fa-solid fa-layer-group"></i> Locality Heatmap Viewer</h3>
+                        <span class="card-caption">Grad-CAM Patch Relevance (14x14 ViT Tokens)</span>
+                    </div>
+
+                    <!-- Heatmap Switcher Tabs -->
+                    <div class="heatmap-tabs">
+                        <button type="button" class="tab-btn active" onclick="switchHeatmap('orig')">
+                            <i class="fa-regular fa-image"></i> Original
+                        </button>
+                        <button type="button" class="tab-btn" onclick="switchHeatmap('global')">
+                            <i class="fa-solid fa-fire"></i> Global Saliency
+                        </button>
+                        <button type="button" class="tab-btn" onclick="switchHeatmap('boundary')">
+                            <i class="fa-solid fa-vector-square"></i> Boundary
+                        </button>
+                        <button type="button" class="tab-btn" onclick="switchHeatmap('eyes')">
+                            <i class="fa-solid fa-eye"></i> Eyes
+                        </button>
+                        <button type="button" class="tab-btn" onclick="switchHeatmap('mouth')">
+                            <i class="fa-solid fa-teeth-open"></i> Mouth
+                        </button>
+                        <button type="button" class="tab-btn" onclick="switchHeatmap('skin')">
+                            <i class="fa-solid fa-fingerprint"></i> Skin
+                        </button>
+                    </div>
+
+                    <!-- Image Display Area -->
+                    <div class="heatmap-display-container">
+                        <img id="activeHeatmapImg" src="{{ heatmaps['global'] }}" alt="Forensic Visualization" class="heatmap-image">
+                        <div class="heatmap-overlay-legend">
+                            <span class="legend-low">Low Anomaly</span>
+                            <div class="legend-gradient"></div>
+                            <span class="legend-high">High Anomaly</span>
+                        </div>
+                    </div>
+
+                    <p class="heatmap-description" id="heatmapDesc">
+                        <strong>Global Saliency:</strong> Visualizing token-level attention from SigLIP's final encoder layer. Warmer colors indicate image regions driving the decision.
+                    </p>
+                </div>
+
+                <!-- RIGHT COLUMN: Concept Bottleneck Decomposition -->
+                <div class="dashboard-card concepts-card">
+                    <div class="card-header">
+                        <h3><i class="fa-solid fa-cubes-stacked"></i> Concept Bottleneck Layer</h3>
+                        <span class="card-caption">Locality-Grounded Manipulation Indicators</span>
+                    </div>
+
+                    <div class="concepts-list">
+                        {% for cid, concept in concepts.items() %}
+                        <div class="concept-item">
+                            <div class="concept-meta">
+                                <span class="concept-title">
+                                    <i class="fa-solid {{ concept.icon }}"></i> {{ concept.name }}
+                                </span>
+                                <span class="concept-status-badge {{ 'badge-anomalous' if concept.is_anomalous else 'badge-nominal' }}">
+                                    {{ concept.status }} ({{ concept.score }}%)
+                                </span>
+                            </div>
+                            <div class="concept-bar-bg">
+                                <div class="concept-bar-fill {{ 'fill-anomalous' if concept.is_anomalous else 'fill-nominal' }}"
+                                     style="width: {{ concept.score }}%;"></div>
+                            </div>
+                            <div class="concept-subtext">{{ concept.description }}</div>
+                        </div>
+                        {% endfor %}
+                    </div>
+                </div>
+
+            </div>
+
+            <!-- SECOND ROW: Concept Leakage & Locality Faithfulness Analysis -->
+            <div class="dashboard-grid grid-secondary">
+                
+                <!-- Concept Leakage Diagnostics -->
+                <div class="dashboard-card leakage-card">
+                    <div class="card-header">
+                        <h3><i class="fa-solid fa-shield-virus"></i> Concept Leakage & Locality Purity</h3>
+                        <span class="card-caption">Out-of-Boundary Shortcut Quantification</span>
+                    </div>
+
+                    <div class="leakage-metrics-container">
+                        <div class="leakage-metric-box">
+                            <div class="metric-value {{ leakage_color }}">{{ locality_faithfulness }}%</div>
+                            <div class="metric-label">Locality Faithfulness</div>
+                            <div class="metric-hint">Attention bounded to facial anatomy</div>
+                        </div>
+
+                        <div class="leakage-metric-box">
+                            <div class="metric-value {{ 'status-danger' if spatial_leakage >= 32.0 else 'status-good' }}">{{ spatial_leakage }}%</div>
+                            <div class="metric-label">Spatial Background Leakage</div>
+                            <div class="metric-hint">Attribution leaking into non-facial regions</div>
+                        </div>
+
+                        <div class="leakage-metric-box">
+                            <div class="metric-value status-good">{{ bottleneck_faithfulness }}%</div>
+                            <div class="metric-label">Bottleneck Purity</div>
+                            <div class="metric-hint">Linear CBM faithfulness to black-box output</div>
+                        </div>
+                    </div>
+
+                    <div class="leakage-assessment-box {{ leakage_color }}">
+                        <strong><i class="fa-solid fa-circle-exclamation"></i> Assessment: {{ leakage_assessment }}</strong>
+                        <p>{{ leakage_details }}</p>
+                    </div>
+                </div>
+
+                <!-- Interactive Human Intervention Studio (Counterfactual Analysis) -->
+                <div class="dashboard-card intervention-card">
+                    <div class="card-header">
+                        <h3><i class="fa-solid fa-sliders"></i> Human Intervention Studio</h3>
+                        <span class="card-caption">Interactive "What-If" Counterfactual Simulation</span>
+                    </div>
+
+                    <p class="intervention-intro">
+                        Test model robustness by manually adjusting concept weights. The Concept Bottleneck recalculates the outcome live:
+                    </p>
+
+                    <div class="intervention-sliders">
+                        {% for cid, concept in concepts.items() %}
+                        <div class="slider-group">
+                            <div class="slider-header">
+                                <label for="slider_{{ cid }}"><i class="fa-solid {{ concept.icon }}"></i> {{ concept.name }}</label>
+                                <span class="slider-val" id="val_{{ cid }}">{{ concept.score }}%</span>
+                            </div>
+                            <input type="range" class="concept-slider" id="slider_{{ cid }}"
+                                   min="0" max="100" step="1" value="{{ concept.score }}"
+                                   data-concept="{{ cid }}" oninput="updateIntervention(this)">
+                        </div>
+                        {% endfor %}
+                    </div>
+
+                    <!-- Live Counterfactual Output Pill -->
+                    <div class="counterfactual-preview">
+                        <span class="cf-label">Simulated Counterfactual Verdict:</span>
+                        <div class="cf-result-badge" id="cfBadge">
+                            <span id="cfVerdictText">{{ prediction }}</span>
+                            (<span id="cfConfidenceText">{{ confidence }}%</span>)
+                        </div>
+                        <button type="button" class="btn-reset" onclick="resetIntervention()">
+                            <i class="fa-solid fa-rotate-left"></i> Reset
+                        </button>
+                    </div>
+
+                </div>
+
+            </div>
+
+            <!-- Footer Action Button -->
+            <div class="dashboard-footer">
+                <a href="{{ url_for('home') }}" class="btn-primary btn-restart">
+                    <i class="fa-solid fa-rotate-right"></i> Test Another Image
+                </a>
+            </div>
+
+        </div>
+
+        <!-- Hidden Data Elements for JavaScript Image Switching -->
+        <div id="xaiData" style="display: none;"
+             data-orig="{{ orig_data_url }}"
+             data-global="{{ heatmaps['global'] }}"
+             data-boundary="{{ heatmaps['boundary'] }}"
+             data-eyes="{{ heatmaps['eyes'] }}"
+             data-mouth="{{ heatmaps['mouth'] }}"
+             data-skin="{{ heatmaps['skin'] }}"
+             {% for cid, concept in concepts.items() %}
+             data-init-{{ cid }}="{{ concept.score }}"
+             {% endfor %}
+        ></div>
+
+        {% endif %}
+
+    </main>
+
+    <!-- About XAI Modal -->
+    <div id="aboutModal" class="modal">
+        <div class="modal-content">
+            <span class="close-modal" onclick="document.getElementById('aboutModal').style.display='none'">&times;</span>
+            <h2><i class="fa-solid fa-brain"></i> Explainable AI in Deepfake Forensics</h2>
+            
+            <h3>1. Locality-Based Concept Bottleneck Models (LCBM)</h3>
+            <p>Traditional deepfake detectors output a binary probability score without spatial or semantic explanations. A Concept Bottleneck Model routes the prediction through human-interpretable forensic concepts (e.g. eye asymmetry, boundary blending seams, mouth distortion, skin smoothing) grounded to local facial anatomy.</p>
+            
+            <h3>2. Concept Leakage</h3>
+            <p>Concept leakage occurs when a model exploits hidden background shortcuts (watermarks, compression noise) rather than intended facial concepts. Our engine isolates spatial background leakage and measures locality faithfulness.</p>
+            
+            <h3>3. Counterfactual Interventions</h3>
+            <p>Forensic analysts can dynamically adjust concept sliders to test counterfactual hypotheses ("Would the image be classified as REAL if eye reflections were consistent?"), guaranteeing model accountability.</p>
+        </div>
+    </div>
+
+    <script src="{{ url_for('static', filename='js/intro.js') }}"></script>
+</body>
+
+</html>
