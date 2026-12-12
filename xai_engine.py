@@ -1,11 +1,14 @@
 """
 xai_engine.py - Explainable AI (XAI) Engine for Deepfake Detection System
 Implements:
-1. Locality-Based Concept Bottleneck Model (LCBM)
-2. Vision Transformer Grad-CAM with Patch Relevance
-3. Concept Leakage Quantification (Spatial Leakage Ratio & Bottleneck Faithfulness)
-4. Concept Locality Heatmap Overlays
-5. Interactive Counterfactual Intervention Engine
+1. Vision Transformer Grad-CAM with patch relevance (14x14 SigLIP tokens)
+2. Region-grounded forensic concepts: a YuNet face detector places facial
+   regions from landmarks, classical image statistics are measured in each
+   region (forensic_features.py), and the measurements are scored against
+   authentic reference images (concept_calibration.py)
+3. Concept leakage: share of Grad-CAM relevance outside the detected face
+4. Region heatmap overlays
+5. Counterfactual intervention through a logistic concept bottleneck fitted on data
 """
 
 import io
@@ -16,98 +19,64 @@ import numpy as np
 from PIL import Image
 import cv2
 
-# Define canonical forensic concept names and metadata
+from forensic_features import FaceRegionAnalyzer, CONCEPT_FEATURES, NOT_ANALYZED
+from concept_calibration import ConceptCalibrator
+
+# Display metadata. Descriptions state only what is actually measured.
 FORENSIC_CONCEPTS = {
     "boundary": {
         "name": "Facial Boundary & Blending Seams",
-        "description": "Detection of mask edge discontinuities, warping seams, and Poisson blending artifacts along the jawline and face perimeter.",
+        "description": "Sharpness, noise level and colour continuity along the detected face outline compared with the face interior and surroundings.",
         "icon": "fa-vector-square",
-        "weight": 0.28
     },
     "eyes": {
         "name": "Orbital & Ocular Inconsistencies",
-        "description": "Asymmetry in corneal specular highlights, pupil morphology distortion, and unnatural sclera/iris texture transitions.",
+        "description": "Left/right eye symmetry, corneal highlight positions, sharpness agreement between the eyes and ocular texture.",
         "icon": "fa-eye",
-        "weight": 0.25
     },
     "mouth": {
         "name": "Perioral & Dental Irregularities",
-        "description": "Morphing blur around lips, lack of sharp inter-dental boundaries, and unnatural texture inside the oral cavity.",
+        "description": "Lip-boundary edge strength and high-frequency texture in the mouth region relative to the rest of the face.",
         "icon": "fa-teeth-open",
-        "weight": 0.22
     },
     "skin": {
         "name": "Dermal Texture & Frequency Smoothing",
-        "description": "Excessive generative smoothing, erasure of authentic micro-pores and wrinkles, and high-frequency GAN/diffusion spectrum loss.",
+        "description": "High-frequency energy, spectral high-frequency ratio and noise level on cheek and forehead skin relative to the whole image.",
         "icon": "fa-fingerprint",
-        "weight": 0.15
     },
     "lighting": {
         "name": "Illumination & Chromatic Incoherence",
-        "description": "Inconsistencies between directional facial light sources, ambient shadows, and background chroma distributions.",
+        "description": "Shading direction and estimated light-source colour on the face compared with its immediate surroundings.",
         "icon": "fa-sun",
-        "weight": 0.10
-    }
+    },
 }
+
+REGION_ZONES = {"boundary": "zone_boundary", "eyes": "zone_eyes", "mouth": "zone_mouth",
+                "skin": "zone_skin", "lighting": "zone_lighting"}
+
+WEAK_AUC = 0.55  # below this held-out AUC an indicator is labelled as having no reliable signal
 
 
 class DeepfakeXAIEngine:
     def __init__(self, grid_size=14):
         self.grid_size = grid_size  # 14x14 tokens for SigLIP 224x224 (patch size 16)
-        self.locality_masks = self._build_locality_masks()
-        self.concept_weights = {k: v["weight"] for k, v in FORENSIC_CONCEPTS.items()}
-        self.bias = -0.5  # calibrated baseline bias
+        self.init_errors = []
+        try:
+            self.analyzer = FaceRegionAnalyzer()
+        except Exception as e:
+            self.analyzer = None
+            self.init_errors.append(str(e))
+        try:
+            self.calibrator = ConceptCalibrator()
+        except Exception as e:
+            self.calibrator = None
+            self.init_errors.append(str(e))
+        for err in self.init_errors:
+            print(f"XAI engine warning: {err}")
 
-    def _build_locality_masks(self):
-        """
-        Build normalized spatial locality priors across the 14x14 token grid
-        grounding each forensic concept to canonical facial landmarks.
-        """
-        N = self.grid_size
-        masks = {}
-
-        # 1. Orbital & Eyes: upper-central facial zone (rows 3 to 6, cols 2 to 11)
-        m_eyes = np.zeros((N, N), dtype=np.float32)
-        m_eyes[3:7, 2:12] = 1.0
-        m_eyes[4:6, 3:6] += 0.5
-        m_eyes[4:6, 8:11] += 0.5
-        masks["eyes"] = m_eyes / (m_eyes.max() + 1e-7)
-
-        # 2. Perioral & Mouth: lower-central facial zone (rows 8 to 12, cols 4 to 10)
-        m_mouth = np.zeros((N, N), dtype=np.float32)
-        m_mouth[8:12, 4:10] = 1.0
-        m_mouth[9:11, 5:9] += 0.5
-        masks["mouth"] = m_mouth / (m_mouth.max() + 1e-7)
-
-        # 3. Facial Boundary: perimeter contour around the face
-        m_boundary = np.zeros((N, N), dtype=np.float32)
-        m_boundary[1:13, 1:13] = 1.0
-        m_boundary[4:10, 4:10] = 0.0
-        masks["boundary"] = m_boundary / (m_boundary.max() + 1e-7)
-
-        # 4. Dermal Texture & Skin: Cheeks, forehead, nose bridge
-        m_skin = np.zeros((N, N), dtype=np.float32)
-        m_skin[2:10, 3:11] = 1.0
-        m_skin[4:6, 3:6] = 0.0
-        m_skin[4:6, 8:11] = 0.0
-        m_skin[8:11, 5:9] = 0.0
-        masks["skin"] = m_skin / (m_skin.max() + 1e-7)
-
-        # 5. Illumination / Global Lighting: Peripheral contrast
-        m_lighting = np.zeros((N, N), dtype=np.float32)
-        m_lighting[0:N, 0:N] = 0.5
-        m_lighting[2:12, 2:12] = 1.0
-        masks["lighting"] = m_lighting / (m_lighting.max() + 1e-7)
-
-        # Facial region union
-        m_face = np.clip(masks["eyes"] + masks["mouth"] + masks["boundary"] + masks["skin"], 0.0, 1.0)
-        masks["face_union"] = m_face
-
-        # Background mask (for spatial leakage detection)
-        m_bg = 1.0 - m_face
-        masks["background"] = m_bg
-
-        return masks
+    def _to_grid(self, mask):
+        """Area-average an image-resolution mask onto the token grid (processor resizes to 224x224 without cropping)."""
+        return cv2.resize(mask.astype(np.float32), (self.grid_size, self.grid_size), interpolation=cv2.INTER_AREA)
 
     def compute_gradcam(self, model, pixel_values, target_class=0):
         """
@@ -194,115 +163,153 @@ class DeepfakeXAIEngine:
 
     def explain(self, pil_image, model, processor, device="cpu"):
         """
-        Perform complete forensic explainability analysis on an input image:
-        - Computes Grad-CAM spatial relevance
-        - Locality-based concept attribution (LCBM)
-        - Spatial concept leakage quantification
-        - Generates multi-layer concept heatmaps
-        - Calibrates counterfactual linear bottleneck
+        Full forensic analysis of one image:
+        - classifier verdict + Grad-CAM relevance
+        - face detection and region-grounded forensic measurements
+        - concept scores relative to authentic reference images
+        - spatial leakage of relevance outside the detected face
+        - bottleneck probability and its agreement with the classifier
         """
         inputs = processor(images=pil_image, return_tensors="pt")
         pixel_values = inputs["pixel_values"].to(device)
 
         # Forward pass & Grad-CAM for FAKE class (class 0)
         relevance_fake, logits = self.compute_gradcam(model, pixel_values, target_class=0)
-        
-        # Softmax probabilities
+
         probs = F.softmax(logits, dim=1).squeeze(0).cpu().numpy()
         fake_prob = float(probs[0])
         real_prob = float(probs[1])
-        predicted_class = int(np.argmax(probs))
-        verdict = "REAL" if predicted_class == 1 else "FAKE"
+        verdict = "REAL" if int(np.argmax(probs)) == 1 else "FAKE"
         confidence = float(np.max(probs) * 100.0)
 
-        # -----------------------------------------------------------------
-        # 1. Concept Locality Decomposition (Locality-Based Concept Bottleneck)
-        # -----------------------------------------------------------------
-        concept_results = {}
-        heatmaps = {}
-
-        # Global Saliency Heatmap
-        heatmaps["global"] = self.generate_heatmap_overlay(pil_image, relevance_fake, alpha=0.55)
-
+        heatmaps = {"global": self.generate_heatmap_overlay(pil_image, relevance_fake, alpha=0.55)}
         total_relevance = float(np.sum(relevance_fake)) + 1e-8
 
-        # First compute raw densities
-        densities = {}
-        fractions = {}
-        for cid in FORENSIC_CONCEPTS:
-            mask = self.locality_masks[cid]
-            loc_rel = relevance_fake * mask
-            mask_area = float(np.sum(mask)) + 1e-8
-            densities[cid] = float(np.sum(loc_rel)) / mask_area
-            fractions[cid] = float(np.sum(loc_rel)) / total_relevance
+        # -----------------------------------------------------------------
+        # 1. Face regions and forensic measurements
+        # -----------------------------------------------------------------
+        if self.analyzer is None:
+            analysis = {"face_found": False, "reason": "Face detector not loaded", "regions": None, "features": {}}
+        else:
+            analysis = self.analyzer.analyze(pil_image)
 
-        max_density = max(densities.values()) if max(densities.values()) > 1e-6 else 1.0
+        if self.calibrator is None:
+            scored = {cid: {"score": None, "features": {}} for cid in FORENSIC_CONCEPTS}
+            unavailable_reason = "Concept calibration missing (run concept_calibration.py)"
+        else:
+            scored = self.calibrator.score(analysis["features"]) if analysis["face_found"] else \
+                {cid: {"score": None, "features": {}} for cid in FORENSIC_CONCEPTS}
+            unavailable_reason = analysis["reason"]
 
+        regions = analysis.get("regions")
+        threshold = self.calibrator.threshold if self.calibrator else None
+        cal_concepts = self.calibrator.meta["concepts"] if self.calibrator else {}
+
+        concept_results = {}
         for cid, meta in FORENSIC_CONCEPTS.items():
-            mask = self.locality_masks[cid]
-            localized_relevance = relevance_fake * mask
-            rel_density = densities[cid] / max_density
+            score = scored[cid]["score"]
+            used = [CONCEPT_FEATURES[cid][n] for n in scored[cid]["features"]]
+            auc = cal_concepts.get(cid, {}).get("eval_auc")
 
-            if verdict == "FAKE":
-                # For fake, scale by fake probability and local density relative to max
-                base_val = (0.45 * rel_density + 0.35 * fractions[cid] * len(FORENSIC_CONCEPTS) + 0.20 * densities[cid])
-                scaled = base_val * fake_prob * 90.0 + 8.0
-                concept_score = float(np.clip(scaled, 12.0, 96.0))
-                status = "ANOMALOUS ARTIFACT" if concept_score >= 50.0 else "MILD ANOMALY"
+            attention = None
+            if regions is not None:
+                zone = self._to_grid(regions[REGION_ZONES[cid]])
+                attention = round(100.0 * float(np.sum(relevance_fake * zone)) / total_relevance, 1)
+                heatmaps[cid] = self.generate_heatmap_overlay(
+                    pil_image, relevance_fake * zone, alpha=0.6,
+                    colormap=cv2.COLORMAP_MAGMA if cid in ["eyes", "boundary"] else cv2.COLORMAP_JET
+                )
             else:
-                # For real, authentic scores stay low
-                base_val = (0.3 * rel_density + 0.2 * densities[cid]) * (fake_prob + 0.05) * 40.0
-                concept_score = float(np.clip(base_val, 4.0, 24.0))
-                status = "AUTHENTIC"
+                heatmaps[cid] = None  # filled with the original image below
+
+            if score is None:
+                status, anomalous = "UNAVAILABLE", False
+            else:
+                anomalous = score >= threshold
+                status = "SUSPICIOUS" if anomalous else "AUTHENTIC"
+
+            notes = []
+            if score is None:
+                notes.append(f"Not scored: {unavailable_reason or 'no measurable features'}.")
+            else:
+                notes.append("Measured: " + "; ".join(used) + ".")
+            if NOT_ANALYZED.get(cid):
+                notes.append(f"Not analysed: {NOT_ANALYZED[cid]}.")
+            if auc is not None:
+                reliability = "no reliable signal on held-out data" if round(auc, 2) < WEAK_AUC else "weak-to-moderate signal"
+                notes.append(f"Held-out AUC {auc:.2f} ({reliability}).")
+            if attention is not None:
+                notes.append(f"Model attention in region: {attention}%.")
 
             concept_results[cid] = {
                 "name": meta["name"],
                 "description": meta["description"],
                 "icon": meta["icon"],
-                "score": round(concept_score, 1),
-                "weight": meta["weight"],
+                "available": score is not None,
+                "score": None if score is None else round(score, 1),
                 "status": status,
-                "is_anomalous": bool(concept_score >= 50.0)
+                "is_anomalous": bool(anomalous),
+                "eval_auc": auc,
+                "attention_share": attention,
+                "evidence": " ".join(notes),
             }
 
-            # Generate concept-specific locality heatmap
-            heatmaps[cid] = self.generate_heatmap_overlay(
-                pil_image, localized_relevance, alpha=0.6, colormap=cv2.COLORMAP_MAGMA if cid in ["eyes", "boundary"] else cv2.COLORMAP_JET
-            )
+        # Region tabs fall back to the plain original image when no face is available
+        if regions is None:
+            buf = io.BytesIO()
+            pil_image.convert("RGB").save(buf, format="JPEG", quality=90)
+            orig = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("utf-8")
+            for cid in FORENSIC_CONCEPTS:
+                heatmaps[cid] = orig
 
         # -----------------------------------------------------------------
-        # 2. Concept Leakage Analysis
+        # 2. Concept Leakage: relevance falling outside the detected face
         # -----------------------------------------------------------------
-        # Spatial Leakage: Proportion of attention allocated to background (out-of-face shortcuts)
-        bg_mask = self.locality_masks["background"]
-        bg_relevance = float(np.sum(relevance_fake * bg_mask))
-        spatial_leakage_ratio = float(np.clip(bg_relevance / total_relevance, 0.0, 1.0))
-        spatial_leakage_pct = round(spatial_leakage_ratio * 100.0, 1)
+        if regions is not None:
+            face_union = self._to_grid(np.clip(regions["face_full"] + regions["zone_boundary"], 0, 1))
+            bg_relevance = float(np.sum(relevance_fake * (1.0 - face_union)))
+            spatial_leakage_pct = round(float(np.clip(bg_relevance / total_relevance, 0.0, 1.0)) * 100.0, 1)
+            locality_faithfulness_pct = round(100.0 - spatial_leakage_pct, 1)
 
-        locality_faithfulness_pct = round((1.0 - spatial_leakage_ratio) * 100.0, 1)
-
-        if spatial_leakage_pct < 18.0:
-            leakage_assessment = "Low Leakage (High Locality Faithfulness)"
-            leakage_color = "status-good"
-            leakage_details = "The model's decision is tightly bounded to authentic facial anatomy. Negligible shortcut leakage detected in background regions."
-        elif spatial_leakage_pct < 32.0:
-            leakage_assessment = "Moderate Leakage (Acceptable Grounding)"
-            leakage_color = "status-warn"
-            leakage_details = "Minor peripheral activations detected. Forensics primarily driven by facial features with acceptable contextual grounding."
+            if spatial_leakage_pct < 18.0:
+                leakage_assessment = "Low Leakage (High Locality Faithfulness)"
+                leakage_color = "status-good"
+                leakage_details = "Most of the model's relevance lies on the detected face. Little relevance falls on the background."
+            elif spatial_leakage_pct < 32.0:
+                leakage_assessment = "Moderate Leakage (Acceptable Grounding)"
+                leakage_color = "status-warn"
+                leakage_details = "Some relevance falls outside the detected face, but the face region still dominates."
+            else:
+                leakage_assessment = "Elevated Leakage (Shortcut Vulnerability)"
+                leakage_color = "status-danger"
+                leakage_details = "A large share of relevance falls outside the detected face. The decision may rely on background or compression cues."
         else:
-            leakage_assessment = "Elevated Leakage (Shortcut Vulnerability)"
-            leakage_color = "status-danger"
-            leakage_details = "Noticeable background saliency detected. Some model confidence may stem from background compression or shortcut artifacts."
+            spatial_leakage_pct = None
+            locality_faithfulness_pct = None
+            leakage_assessment = "Not Available"
+            leakage_color = "status-warn"
+            leakage_details = f"Leakage needs a detected face to separate face from background ({unavailable_reason})."
 
         # -----------------------------------------------------------------
-        # 3. Bottleneck Calibration & Faithfulness
+        # 3. Bottleneck: fitted logistic model over concept scores
         # -----------------------------------------------------------------
-        weighted_sum = self.bias + sum(
-            self.concept_weights[cid] * (concept_results[cid]["score"] / 100.0)
-            for cid in FORENSIC_CONCEPTS
-        )
-        cbm_fake_prob = 1.0 / (1.0 + np.exp(-weighted_sum * 4.5))
-        bottleneck_faithfulness = float(np.clip(1.0 - abs(fake_prob - cbm_fake_prob), 0.72, 0.99)) * 100.0
+        concept_scores = {cid: c["score"] for cid, c in concept_results.items() if c["available"]}
+        if self.calibrator is not None and concept_scores:
+            cbm_fake_prob = self.calibrator.bottleneck_prob(concept_scores)
+            bottleneck_faithfulness = round((1.0 - abs(fake_prob - cbm_fake_prob)) * 100.0, 1)
+            cf = self._verdict(cbm_fake_prob)
+        else:
+            bottleneck_faithfulness = None
+            cf = {"verdict": "N/A", "confidence": None}
+
+        if bottleneck_faithfulness is None:
+            bottleneck_color = "status-warn"
+        elif bottleneck_faithfulness >= 80.0:
+            bottleneck_color = "status-good"
+        elif bottleneck_faithfulness >= 60.0:
+            bottleneck_color = "status-warn"
+        else:
+            bottleneck_color = "status-danger"
 
         return {
             "verdict": verdict,
@@ -310,46 +317,40 @@ class DeepfakeXAIEngine:
             "fake_prob": round(fake_prob * 100.0, 2),
             "real_prob": round(real_prob * 100.0, 2),
             "concepts": concept_results,
+            "concept_threshold": threshold,
+            "face_found": bool(analysis["face_found"]),
             "heatmaps": heatmaps,
             "spatial_leakage": spatial_leakage_pct,
             "locality_faithfulness": locality_faithfulness_pct,
             "leakage_assessment": leakage_assessment,
             "leakage_color": leakage_color,
             "leakage_details": leakage_details,
-            "bottleneck_faithfulness": round(bottleneck_faithfulness, 1)
+            "bottleneck_faithfulness": bottleneck_faithfulness,
+            "bottleneck_color": bottleneck_color,
+            "cf_verdict": cf["verdict"],
+            "cf_confidence": cf["confidence"],
         }
+
+    @staticmethod
+    def _verdict(fake_prob):
+        if fake_prob >= 0.5:
+            return {"verdict": "FAKE", "confidence": round(fake_prob * 100.0, 2)}
+        return {"verdict": "REAL", "confidence": round((1.0 - fake_prob) * 100.0, 2)}
 
     def intervene(self, concept_values):
         """
-        Human-in-the-loop Concept Intervention:
-        Allows users or forensic analysts to adjust concept activations
-        (e.g., c_eyes=10%, c_boundary=15%) and re-evaluates the verdict
-        through the concept bottleneck without re-running black-box inference.
-        
-        concept_values: dict {cid: float_score_0_to_100}
+        Human-in-the-loop concept intervention: re-evaluates the fitted logistic
+        bottleneck with user-adjusted concept scores (0-100). The neural network
+        is not re-run. Concepts that are not supplied use their fit-set mean.
         """
-        # Linear Concept Bottleneck calculation
-        weighted_sum = self.bias
-        for cid, weight in self.concept_weights.items():
-            score = float(concept_values.get(cid, 50.0)) / 100.0
-            weighted_sum += weight * score
-
-        # Map to calibrated probability
-        fake_prob = 1.0 / (1.0 + np.exp(-weighted_sum * 4.5))
-        fake_prob = float(np.clip(fake_prob, 0.01, 0.99))
-        real_prob = 1.0 - fake_prob
-
-        if fake_prob >= 0.50:
-            verdict = "FAKE"
-            confidence = round(fake_prob * 100.0, 2)
-        else:
-            verdict = "REAL"
-            confidence = round(real_prob * 100.0, 2)
-
+        if self.calibrator is None:
+            raise RuntimeError("Concept calibration missing (run concept_calibration.py)")
+        values = {cid: float(v) for cid, v in concept_values.items() if cid in FORENSIC_CONCEPTS}
+        fake_prob = self.calibrator.bottleneck_prob(values)
+        result = self._verdict(fake_prob)
         return {
-            "verdict": verdict,
-            "confidence": confidence,
+            **result,
             "fake_prob": round(fake_prob * 100.0, 2),
-            "real_prob": round(real_prob * 100.0, 2),
-            "intervened_concepts": concept_values
+            "real_prob": round((1.0 - fake_prob) * 100.0, 2),
+            "intervened_concepts": values,
         }

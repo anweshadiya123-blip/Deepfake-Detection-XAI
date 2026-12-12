@@ -157,9 +157,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const badge = document.getElementById('cfBadge');
     const verdictText = document.getElementById('cfVerdictText');
     if (badge && verdictText) {
-        if (verdictText.innerText.trim() === 'REAL') {
+        const v = verdictText.innerText.trim();
+        if (v === 'REAL') {
             badge.classList.add('cf-real');
-        } else {
+        } else if (v === 'FAKE') {
             badge.classList.add('cf-fake');
         }
     }

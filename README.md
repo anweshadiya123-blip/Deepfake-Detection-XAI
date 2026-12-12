@@ -1,15 +1,16 @@
 # DeepGuard: Deepfake Detection with Explainable AI
 
-DeepGuard is a Flask web app that checks whether an image of a face is **real or fake**. It also explains the result. It uses a SigLIP Vision Transformer image classifier, fine-tuned on a labelled dataset of real and fake images. On top of the classifier, an explainability layer shows *where* the model looked, links that evidence to facial regions and measures how much of the decision came from the background.
+DeepGuard is a Flask web app that checks whether an image of a face is **real or fake**. It also explains the result. It uses a SigLIP Vision Transformer image classifier, fine-tuned on a labelled dataset of real and fake images. On top of the classifier, an explainability layer shows *where* the model looked, measures forensic statistics inside the detected facial regions and measures how much of the decision came from the background.
 
 ## Key Features
 
 - **Real / fake classification** of an uploaded image, with a confidence score.
 - **Grad-CAM heatmaps** taken from the last transformer layer, showing which 14×14 image patches drove the "fake" prediction.
-- **Heatmaps for each region**: you can switch between the original image, global saliency and four facial regions (boundary, eyes, mouth, skin).
-- **Concept scores** for five forensic indicators: facial boundary seams, eyes, mouth, skin texture and lighting. Each is marked as anomalous or nominal.
-- **Concept leakage analysis**: locality faithfulness, the share of relevance that falls in the background (spatial leakage), and a written assessment.
-- **"What-if" sliders**: change concept scores and see a simulated verdict update straight away through the `/intervene` API.
+- **Face and landmark detection** with OpenCV's YuNet model, which places the eye, mouth, skin and face-outline regions for each image.
+- **Heatmaps for each region**: you can switch between the original image, global saliency and four detected facial regions (boundary, eyes, mouth, skin).
+- **Concept scores** for five forensic indicators: facial boundary seams, eyes, mouth, skin texture and lighting. Each is measured from the image's pixels and scored against authentic reference faces, and each is marked **AUTHENTIC**, **SUSPICIOUS** or **UNAVAILABLE**. The panel lists what was measured, what was not, and the indicator's held-out AUC.
+- **Concept leakage analysis**: locality faithfulness, the share of relevance that falls outside the detected face (spatial leakage), and a written assessment.
+- **"What-if" sliders**: change concept scores and see the verdict of a logistic concept bottleneck, fitted on data, update straight away through the `/intervene` API.
 - **Training and evaluation scripts** with early stopping, mixed-precision training, confusion matrices and loss/accuracy plots.
 
 ## Technologies Used
@@ -17,7 +18,7 @@ DeepGuard is a Flask web app that checks whether an image of a face is **real or
 | Area | Tools |
 |------|-------|
 | Model | PyTorch, Hugging Face Transformers (`SiglipForImageClassification`) |
-| Explainability | Custom Grad-CAM (PyTorch hooks), NumPy, OpenCV |
+| Explainability | Custom Grad-CAM (PyTorch hooks), OpenCV (YuNet face detector, image filters), NumPy |
 | Web app | Flask, Jinja2, HTML/CSS, vanilla JavaScript, Font Awesome |
 | Training and evaluation | scikit-learn (accuracy, F1, confusion matrix), Matplotlib, Seaborn |
 | Image handling | Pillow |
@@ -30,12 +31,14 @@ The base model is [`prithivMLmods/deepfake-detector-model-v1`](https://huggingfa
 ```
 Deepfake detection system/
 ├── app.py                  # Flask app: model loading and routes (/, /predict, /intervene)
-├── xai_engine.py           # Grad-CAM, concept scoring, leakage analysis, intervention logic
+├── xai_engine.py           # Grad-CAM, concept results, leakage analysis, intervention logic
+├── forensic_features.py    # Face/landmark detection and per-region forensic measurements
+├── concept_calibration.py  # Scores measurements vs. authentic images; fits the bottleneck
 ├── dataset1.py             # PyTorch Dataset that reads images from class-named folders
 ├── train2.py               # Fine-tuning script (saves best_checkpoint.pt and plots)
 ├── test_dataset.py         # Evaluates the model on the test split
 ├── test_app_e2e.py         # End-to-end pytest for the Flask routes
-├── download_model.py       # Downloads the base model into ./deepfake_model
+├── download_model.py       # Downloads the base model and the YuNet face detector
 ├── testgpu.py              # Checks whether CUDA is available
 ├── requirements.txt
 ├── templates/
@@ -45,6 +48,9 @@ Deepfake detection system/
 │   ├── js/intro.js         # Heatmap switcher and intervention sliders
 │   └── images/bg.png
 ├── plots/                  # Training/validation/test plots
+├── models/
+│   ├── face_detection_yunet_2023mar.onnx   # YuNet face detector (OpenCV Zoo)
+│   └── concept_calibration.npz             # Output of concept_calibration.py
 ├── deepfake_model/         # Downloaded model files (not committed)
 ├── Dataset/                # Train / Validation / Test images (not committed)
 └── best_checkpoint.pt      # Fine-tuned weights (not committed)
@@ -67,10 +73,8 @@ Deepfake detection system/
 
    ```bash
    pip install -r requirements.txt
-   pip install opencv-python pytest
    ```
 
-   > `opencv-python` (used by `xai_engine.py`) and `pytest` are not listed in `requirements.txt` yet, so install them separately.
    > `requirements.txt` pins Linux CUDA 13 builds (`nvidia-*`, `triton`, `cuda-*`). On Windows, macOS or CPU-only machines, install PyTorch for your platform from [pytorch.org](https://pytorch.org/get-started/locally/) first. Then install the other packages without the CUDA-specific lines.
 
 3. **Download the base model**
@@ -79,7 +83,7 @@ Deepfake detection system/
    python download_model.py
    ```
 
-   This saves the model and its image processor to `./deepfake_model`.
+   This saves the model and its image processor to `./deepfake_model`. It also saves the YuNet face detector to `./models`.
 
 4. **(Optional) Prepare the dataset**: only needed for training or evaluation. Folder names are used as class labels:
 
@@ -105,8 +109,11 @@ If `best_checkpoint.pt` is in the project root, the app loads those fine-tuned w
 ```bash
 python train2.py        # fine-tune; saves best_checkpoint.pt and plots/*.png
 python test_dataset.py  # evaluate on Dataset/Test; prints accuracy/F1 and saves plots/test_confusion_matrix.png
+python concept_calibration.py  # rebuild models/concept_calibration.npz from Dataset/Validation and Dataset/Test
 pytest test_app_e2e.py  # end-to-end route tests (needs Dataset/Validation images)
 ```
+
+`concept_calibration.py` samples 2,000 images per class from `Dataset/Validation` to build the authentic reference distributions and fit the bottleneck. It then evaluates on 1,000 images per class from `Dataset/Test`. Rerun it whenever you change `forensic_features.py` or the dataset.
 
 Training settings in `train2.py`: AdamW (learning rate 5e-5), batch size 32, up to 10 epochs, linear schedule with 10% warmup, gradient clipping, mixed precision, and early stopping on validation loss (patience 3).
 
@@ -121,11 +128,22 @@ Training settings in `train2.py`: AdamW (learning rate 5e-5), batch size 32, up 
 ### Explainable AI
 
 - **Grad-CAM over ViT tokens:** hooks on the final encoder layer record activations and gradients for the "fake" score. Each of the 196 tokens (a 14×14 grid) gets a relevance score: activation × gradient, summed over features, with negatives set to zero. The scores are normalised, enlarged to the image size and drawn as a colour overlay.
-- **Region-based concept scores:** fixed spatial masks on the 14×14 grid stand for facial regions: eyes, mouth, face boundary, skin and lighting. Each concept score comes from how much Grad-CAM relevance falls inside its region, scaled by the predicted fake probability. Scores of 50% or more are marked as anomalous.
-- **Concept leakage:** relevance that falls outside the facial-region masks counts as *spatial background leakage*. *Locality faithfulness* is 100% minus that leakage. Leakage below 18% is rated low, 18–32% moderate and 32% or more elevated. *Bottleneck purity* measures how closely the concept-based estimate matches the classifier's own probability.
-- **Counterfactual intervention:** the sliders send concept scores to `/intervene`. There, a weighted linear combination with fixed concept weights and a sigmoid produces a simulated verdict. The neural network is not run again.
+- **Face regions:** YuNet finds the largest face and five landmarks (eye centres, nose tip and mouth corners). From these the app places the eye patches, mouth, cheek and forehead skin, the face outline band and the surrounding area.
+- **Forensic measurements**, computed from the pixels in those regions (`forensic_features.py`):
 
-> **Limitations:** the region masks are fixed positions on the grid. They assume a roughly centred, front-facing face, and the app does not detect faces. Concept weights are set by hand rather than learned. Treat the concept scores and the simulated verdict as explanation aids, not as separate detectors.
+  | Concept | What is measured | Not analysed |
+  |---------|------------------|--------------|
+  | Boundary | Laplacian sharpness of the outline band vs. face interior; noise-level (MAD) mismatch face vs. surroundings; colour (Lab chroma) discontinuity along the outline | Geometric warping |
+  | Eyes | Left/right appearance asymmetry; corneal highlight position mismatch; sharpness mismatch between eyes; ocular high-frequency texture | Iris/pupil shape |
+  | Mouth | Lip-boundary edge strength and high-frequency texture vs. the face | Teeth structure |
+  | Skin | High-frequency energy, FFT high-frequency ratio and noise level of cheek/forehead skin vs. the whole image | — |
+  | Lighting | Shading direction (plane fit of luminance) face vs. surroundings; white-patch light-source colour face vs. surroundings | Cast-shadow geometry |
+
+- **Concept scores** (`concept_calibration.py`): each measurement becomes a percentile against authentic reference faces. The percentiles are combined, weighted by how well each feature separated real from fake on the fit set, and then ranked against authentic faces again. A score of 90 means "more unusual than 90% of real faces". **SUSPICIOUS is at 90 or above.** If no face is found, the concepts are marked UNAVAILABLE and no score is shown.
+- **Concept leakage:** the share of Grad-CAM relevance outside the detected face counts as *spatial background leakage*. *Locality faithfulness* is 100% minus that leakage. Leakage below 18% is rated low, 18–32% moderate and 32% or more elevated. *Bottleneck purity* measures how closely the concept bottleneck's probability matches the classifier's.
+- **Counterfactual intervention:** the sliders send concept scores to `/intervene`. There a logistic regression, fitted on the calibration set's concept scores, produces a simulated verdict. The neural network is not run again.
+
+> **Limitations:** the hand-crafted indicators are weak on this dataset. Held-out AUC on 1,906 Test images is about 0.51 (boundary), 0.55 (eyes), 0.63 (mouth), 0.56 (skin) and 0.50 (lighting), and the bottleneck reaches 58% accuracy. They are explanation aids that show measurable regional evidence. They are not independent detectors, and the classifier's verdict does not depend on them. The panel shows each indicator's AUC so this is visible to users.
 
 ## Further Reading
 

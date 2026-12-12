@@ -715,6 +715,23 @@ body {
     line-height: 1.4;
 }
 
+.badge-unavailable {
+    background: rgba(176, 168, 185, 0.12);
+    color: var(--text-muted);
+    border: 1px solid rgba(176, 168, 185, 0.3);
+}
+
+.concept-evidence {
+    margin-top: 4px;
+    font-size: 0.72rem;
+    opacity: 0.85;
+}
+
+.concept-legend {
+    margin-top: 12px;
+    font-style: italic;
+}
+
 /* Leakage Analysis Card */
 .leakage-metrics-container {
     display: grid;

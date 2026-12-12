@@ -142,18 +142,28 @@
                                 <span class="concept-title">
                                     <i class="fa-solid {{ concept.icon }}"></i> {{ concept.name }}
                                 </span>
+                                {% if concept.available %}
                                 <span class="concept-status-badge {{ 'badge-anomalous' if concept.is_anomalous else 'badge-nominal' }}">
                                     {{ concept.status }} ({{ concept.score }}%)
                                 </span>
+                                {% else %}
+                                <span class="concept-status-badge badge-unavailable">UNAVAILABLE</span>
+                                {% endif %}
                             </div>
                             <div class="concept-bar-bg">
                                 <div class="concept-bar-fill {{ 'fill-anomalous' if concept.is_anomalous else 'fill-nominal' }}"
-                                     style="width: {{ concept.score }}%;"></div>
+                                     style="width: {{ concept.score if concept.available else 0 }}%;"></div>
                             </div>
                             <div class="concept-subtext">{{ concept.description }}</div>
+                            <div class="concept-subtext concept-evidence">{{ concept.evidence }}</div>
                         </div>
                         {% endfor %}
                     </div>
+                    {% if concept_threshold is not none %}
+                    <p class="concept-subtext concept-legend">
+                        Score = percentile among authentic reference faces (higher = more unusual). SUSPICIOUS at &ge; {{ concept_threshold|round|int }}%. Indicators are hand-crafted image statistics, separate from the classifier's verdict.
+                    </p>
+                    {% endif %}
                 </div>
 
             </div>
@@ -170,19 +180,19 @@
 
                     <div class="leakage-metrics-container">
                         <div class="leakage-metric-box">
-                            <div class="metric-value {{ leakage_color }}">{{ locality_faithfulness }}%</div>
+                            <div class="metric-value {{ leakage_color }}">{{ '%s%%'|format(locality_faithfulness) if locality_faithfulness is not none else 'N/A' }}</div>
                             <div class="metric-label">Locality Faithfulness</div>
                             <div class="metric-hint">Attention bounded to facial anatomy</div>
                         </div>
 
                         <div class="leakage-metric-box">
-                            <div class="metric-value {{ leakage_color }}">{{ spatial_leakage }}%</div>
+                            <div class="metric-value {{ leakage_color }}">{{ '%s%%'|format(spatial_leakage) if spatial_leakage is not none else 'N/A' }}</div>
                             <div class="metric-label">Spatial Background Leakage</div>
                             <div class="metric-hint">Attribution leaking into non-facial regions</div>
                         </div>
 
                         <div class="leakage-metric-box">
-                            <div class="metric-value status-good">{{ bottleneck_faithfulness }}%</div>
+                            <div class="metric-value {{ bottleneck_color }}">{{ '%s%%'|format(bottleneck_faithfulness) if bottleneck_faithfulness is not none else 'N/A' }}</div>
                             <div class="metric-label">Bottleneck Purity</div>
                             <div class="metric-hint">Linear CBM faithfulness to black-box output</div>
                         </div>
@@ -202,11 +212,11 @@
                     </div>
 
                     <p class="intervention-intro">
-                        Test model robustness by manually adjusting concept weights. The Concept Bottleneck recalculates the outcome live:
+                        Adjust the concept scores to see how the concept bottleneck (a logistic model fitted on these scores) changes its verdict. The neural network is not re-run:
                     </p>
 
                     <div class="intervention-sliders">
-                        {% for cid, concept in concepts.items() %}
+                        {% for cid, concept in concepts.items() if concept.available %}
                         <div class="slider-group">
                             <div class="slider-header">
                                 <label for="slider_{{ cid }}"><i class="fa-solid {{ concept.icon }}"></i> {{ concept.name }}</label>
@@ -216,6 +226,8 @@
                                    min="0" max="100" step="1" value="{{ concept.score }}"
                                    data-concept="{{ cid }}" oninput="updateIntervention(this)">
                         </div>
+                        {% else %}
+                        <p class="intervention-intro">No concept scores are available for this image, so there is nothing to adjust.</p>
                         {% endfor %}
                     </div>
 
@@ -223,8 +235,8 @@
                     <div class="counterfactual-preview">
                         <span class="cf-label">Simulated Counterfactual Verdict:</span>
                         <div class="cf-result-badge" id="cfBadge">
-                            <span id="cfVerdictText">{{ prediction }}</span>
-                            (<span id="cfConfidenceText">{{ confidence }}%</span>)
+                            <span id="cfVerdictText">{{ cf_verdict }}</span>
+                            (<span id="cfConfidenceText">{{ '%s%%'|format(cf_confidence) if cf_confidence is not none else 'N/A' }}</span>)
                         </div>
                         <button type="button" class="btn-reset" onclick="resetIntervention()">
                             <i class="fa-solid fa-rotate-left"></i> Reset
@@ -252,7 +264,7 @@
              data-eyes="{{ heatmaps['eyes'] }}"
              data-mouth="{{ heatmaps['mouth'] }}"
              data-skin="{{ heatmaps['skin'] }}"
-             {% for cid, concept in concepts.items() %}
+             {% for cid, concept in concepts.items() if concept.available %}
              data-init-{{ cid }}="{{ concept.score }}"
              {% endfor %}
         ></div>

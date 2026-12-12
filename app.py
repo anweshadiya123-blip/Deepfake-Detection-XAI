@@ -103,7 +103,12 @@ def predict():
             leakage_assessment=xai_result["leakage_assessment"],
             leakage_color=xai_result["leakage_color"],
             leakage_details=xai_result["leakage_details"],
-            bottleneck_faithfulness=xai_result["bottleneck_faithfulness"]
+            bottleneck_faithfulness=xai_result["bottleneck_faithfulness"],
+            bottleneck_color=xai_result["bottleneck_color"],
+            concept_threshold=xai_result["concept_threshold"],
+            face_found=xai_result["face_found"],
+            cf_verdict=xai_result["cf_verdict"],
+            cf_confidence=xai_result["cf_confidence"]
         )
         
     except Exception as e:
