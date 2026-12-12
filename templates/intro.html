@@ -10,7 +10,7 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='css/intro.css') }}">
 </head>
 
-<body style="background-image: url({{ url_for('static', filename='images/bg.png') }});">
+<body style="background-image: url('{{ url_for('static', filename='images/bg.png') }}');">
 
     <!-- Flash Messages -->
     <div class="flash-container">
@@ -31,7 +31,7 @@
         </div>
         <div class="nav-links">
             <a href="{{ url_for('home') }}"><i class="fa-solid fa-house"></i> Home</a>
-            <a href="#aboutModal" onclick="document.getElementById('aboutModal').style.display='flex'"><i class="fa-solid fa-circle-info"></i> About XAI</a>
+            <a href="#aboutModal" onclick="document.getElementById('aboutModal').style.display='flex'; return false;"><i class="fa-solid fa-circle-info"></i> About XAI</a>
         </div>
     </nav>
 
@@ -93,10 +93,10 @@
 
                     <!-- Heatmap Switcher Tabs -->
                     <div class="heatmap-tabs">
-                        <button type="button" class="tab-btn active" onclick="switchHeatmap('orig')">
+                        <button type="button" class="tab-btn" onclick="switchHeatmap('orig')">
                             <i class="fa-regular fa-image"></i> Original
                         </button>
-                        <button type="button" class="tab-btn" onclick="switchHeatmap('global')">
+                        <button type="button" class="tab-btn active" onclick="switchHeatmap('global')">
                             <i class="fa-solid fa-fire"></i> Global Saliency
                         </button>
                         <button type="button" class="tab-btn" onclick="switchHeatmap('boundary')">
@@ -176,7 +176,7 @@
                         </div>
 
                         <div class="leakage-metric-box">
-                            <div class="metric-value {{ 'status-danger' if spatial_leakage >= 32.0 else 'status-good' }}">{{ spatial_leakage }}%</div>
+                            <div class="metric-value {{ leakage_color }}">{{ spatial_leakage }}%</div>
                             <div class="metric-label">Spatial Background Leakage</div>
                             <div class="metric-hint">Attribution leaking into non-facial regions</div>
                         </div>
