@@ -20,3 +20,7 @@ best_checkpoint.pt
 
 
 *.json
+
+# CBM caches (rebuilt by build_cbm_dataset.py) and local pre-CBM backups
+cbm_cache/
+backups/

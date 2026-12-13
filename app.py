@@ -166,6 +166,8 @@ def predict():
             face_found=xai_result["face_found"],
             cf_verdict=xai_result["cf_verdict"],
             cf_confidence=xai_result["cf_confidence"],
+            cbm_fake_prob=xai_result["cbm_fake_prob"],
+            cbm_concepts=xai_result["cbm_concepts"],
             compare_id=compare_id
         )
         
@@ -176,7 +178,8 @@ def predict():
 @app.route('/intervene', methods=['POST'])
 def intervene():
     """
-    Endpoint for real-time concept slider adjustments (Human-in-the-loop Counterfactual Analysis).
+    Human Intervention Studio: runs the trained CBM's task head on the five submitted
+    bottleneck values. The detector is not involved.
     """
     try:
         data = request.get_json(force=True)
@@ -264,6 +267,7 @@ def api_explain(method):
                 "spatial_leakage": r["spatial_leakage"],
                 "bottleneck_faithfulness": r["bottleneck_faithfulness"],
                 "cbm_verdict": r["cf_verdict"],
+                "cbm_fake_prob": r["cbm_fake_prob"],
             })
         else:
             disp = _display_base(entry["image"])

@@ -1,49 +1,53 @@
 """
-concept_calibration.py - Turns raw forensic measurements into concept scores.
+concept_calibration.py - Turns raw forensic measurements into the CBM's concept TARGETS.
 
-Scoring is empirical and relative to AUTHENTIC images:
-  1. Each raw feature is oriented so that larger = more like the fake images
-     (direction chosen from its AUC on the fit set).
-  2. Feature percentile = % of authentic reference images with a less extreme value.
-  3. Concept raw score = mean of its feature percentiles, weighted by each
-     feature's discriminative power |AUC - 0.5| on the fit set.
-  4. Concept score (0-100) = percentile of that raw score among authentic references.
-     A score of 90 means "more anomalous than 90% of real faces".
+These targets are AUTOMATICALLY DERIVED weak labels, not human-verified annotations.
+They are reproducible measurements of image statistics inside landmark-placed facial
+regions (forensic_features.py). They do not state that a region was manipulated.
 
-The concept bottleneck (concept scores -> fake probability) is a logistic
-regression fitted on the same fit set. Concept AUCs and bottleneck accuracy are
-measured on a separate held-out split (Dataset/Test).
+Scoring is relative to AUTHENTIC images of the TRAIN split only:
+  1. Each raw feature is oriented so that larger = more like the fake training images
+     (direction chosen from its AUC on Train).
+  2. Feature percentile = % of authentic Train images with a less extreme value.
+  3. Concept raw score = mean of its feature percentiles, weighted by each feature's
+     discriminative power |AUC - 0.5| on Train.
+  4. Concept score (0-100) = percentile of that raw score among authentic Train images.
+     A score of 90 means "more unusual than 90% of authentic training faces".
 
-Run:  python concept_calibration.py         (writes models/concept_calibration.npz)
+Validation and Test images are scored with the Train references, never refitted, so
+there is no leakage into the evaluation splits.
+
+This module replaces the earlier post-hoc logistic bottleneck. The bottleneck and the
+task classifier now live in cbm_model.py and are trained by train_cbm.py.
 """
 
 import os
 import json
-import glob
-import argparse
 import numpy as np
 
 from forensic_features import CONCEPT_FEATURES
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CALIBRATION_PATH = os.path.join(BASE_DIR, "models", "concept_calibration.npz")
+TARGETS_PATH = os.path.join(BASE_DIR, "models", "cbm", "concept_targets.npz")
 
 SUSPICIOUS_THRESHOLD = 90.0  # concept score (authentic-reference percentile) at/above which a concept is SUSPICIOUS
+FEATURE_NAMES = [n for c in CONCEPT_FEATURES.values() for n in c]
+CONCEPT_IDS = list(CONCEPT_FEATURES)
+LABEL_PROVENANCE = ("automatic: forensic_features.py measurements scored against authentic Train images "
+                    "(concept_calibration.py); not human-verified annotations")
 
 
 def _auc(neg, pos):
-    """Mann-Whitney AUC: P(pos > neg)."""
-    neg, pos = np.asarray(neg), np.asarray(pos)
+    """Mann-Whitney AUC: P(pos > neg), ties averaged."""
+    neg, pos = np.asarray(neg, np.float64), np.asarray(pos, np.float64)
     if len(neg) == 0 or len(pos) == 0:
         return 0.5
     allv = np.concatenate([neg, pos])
+    _, inv, counts = np.unique(allv, return_inverse=True, return_counts=True)
     order = allv.argsort(kind="mergesort")
     ranks = np.empty(len(allv))
     ranks[order] = np.arange(1, len(allv) + 1)
-    # average ranks for ties
-    _, inv, counts = np.unique(allv, return_inverse=True, return_counts=True)
-    sums = np.bincount(inv, weights=ranks)
-    ranks = (sums / counts)[inv]
+    ranks = (np.bincount(inv, weights=ranks) / counts)[inv]
     rp = ranks[len(neg):].sum()
     return float((rp - len(pos) * (len(pos) + 1) / 2) / (len(pos) * len(neg)))
 
@@ -53,9 +57,11 @@ def _pct(sorted_ref, v):
 
 
 class ConceptCalibrator:
-    def __init__(self, path=CALIBRATION_PATH):
+    """Scores raw feature measurements against the Train-split authentic references."""
+
+    def __init__(self, path=TARGETS_PATH):
         if not os.path.exists(path):
-            raise FileNotFoundError(f"Concept calibration not found at {path}. Run concept_calibration.py.")
+            raise FileNotFoundError(f"Concept targets not found at {path}. Run build_cbm_dataset.py.")
         data = np.load(path, allow_pickle=False)
         self.meta = json.loads(str(data["meta"]))
         self.feature_ref = {k[len("ref_"):]: data[k] for k in data.files if k.startswith("ref_")}
@@ -65,179 +71,70 @@ class ConceptCalibrator:
     def threshold(self):
         return self.meta["threshold"]
 
-    def feature_percentiles(self, feats):
-        out = {}
-        for name, value in feats.items():
-            fm = self.meta["features"].get(name)
-            if fm is None or name not in self.feature_ref:
-                continue
-            out[name] = _pct(self.feature_ref[name], fm["direction"] * value)
+    def score_matrix(self, F):
+        """F: (N, 14) raw features in FEATURE_NAMES order, NaN = missing. Returns (N, 5) scores, NaN = not measurable."""
+        F = np.asarray(F, np.float64)
+        P = np.full(F.shape, np.nan)
+        for j, name in enumerate(FEATURE_NAMES):
+            ok = np.isfinite(F[:, j])
+            P[ok, j] = _pct(self.feature_ref[name], self.meta["features"][name]["direction"] * F[ok, j])
+        out = np.full((len(F), len(CONCEPT_IDS)), np.nan)
+        for k, cid in enumerate(CONCEPT_IDS):
+            cols = [FEATURE_NAMES.index(n) for n in CONCEPT_FEATURES[cid]]
+            w = np.array([self.meta["features"][FEATURE_NAMES[c]]["weight"] for c in cols])
+            p = P[:, cols]
+            mask = np.isfinite(p)
+            wsum = (mask * w).sum(1)
+            raw = np.where(wsum > 0, np.nansum(np.where(mask, p, 0.0) * w, 1) / np.maximum(wsum, 1e-12), np.nan)
+            ok = np.isfinite(raw)
+            out[ok, k] = _pct(self.concept_ref[cid], raw[ok])
         return out
-
-    def concept_raw(self, cid, feat_pcts):
-        names = [n for n in CONCEPT_FEATURES[cid] if n in feat_pcts]
-        if not names:
-            return None
-        w = np.array([self.meta["features"][n]["weight"] for n in names])
-        p = np.array([feat_pcts[n] for n in names])
-        return float((w * p).sum() / w.sum())
 
     def score(self, feats):
-        """Returns {cid: dict(score, features_used, feature_percentiles)}; score None if not measurable."""
-        fp = self.feature_percentiles(feats)
-        out = {}
-        for cid in CONCEPT_FEATURES:
-            raw = self.concept_raw(cid, fp)
-            score = None if raw is None else float(_pct(self.concept_ref[cid], raw))
-            out[cid] = {
-                "score": score,
-                "features": {n: fp[n] for n in CONCEPT_FEATURES[cid] if n in fp},
-            }
-        return out
-
-    def bottleneck_prob(self, concept_scores):
-        """Fake probability from the fitted logistic bottleneck. Missing concepts use the fit-set mean."""
-        lr = self.meta["bottleneck"]
-        z = lr["bias"]
-        for cid, wt in lr["weights"].items():
-            v = concept_scores.get(cid)
-            if v is None:
-                v = lr["means"][cid]
-            z += wt * (float(v) / 100.0)
-        return float(1.0 / (1.0 + np.exp(-z)))
+        """feats: dict from FaceRegionAnalyzer.analyze()['features'] -> {cid: score or None}."""
+        row = np.array([[feats.get(n, np.nan) for n in FEATURE_NAMES]], np.float64)
+        s = self.score_matrix(row)[0]
+        return {cid: (None if not np.isfinite(v) else float(v)) for cid, v in zip(CONCEPT_IDS, s)}
 
 
-# ----------------------------------------------------------------------
-# Calibration script
-# ----------------------------------------------------------------------
-def _extract(paths):
-    from PIL import Image
-    from forensic_features import FaceRegionAnalyzer
-    fa = FaceRegionAnalyzer()
-    out = []
-    for p in paths:
-        try:
-            r = fa.analyze(Image.open(p))
-            out.append(r["features"] if r["face_found"] else None)
-        except Exception:
-            out.append(None)
-    return out
-
-
-def _extract_parallel(paths, workers):
-    if workers <= 1:
-        return _extract(paths)
-    from multiprocessing import Pool
-    chunks = [paths[i::workers] for i in range(workers)]
-    with Pool(workers) as pool:
-        parts = pool.map(_extract, chunks)
-    out = [None] * len(paths)
-    for i, part in enumerate(parts):
-        out[i::workers] = part
-    return out
-
-
-def _sample(folder, n, rng):
-    files = sorted(glob.glob(os.path.join(folder, "*")))
-    idx = rng.choice(len(files), size=min(n, len(files)), replace=False)
-    return [files[i] for i in idx]
-
-
-def calibrate(data_root, n_fit, n_eval, workers, seed=0):
-    from sklearn.linear_model import LogisticRegression
-
-    rng = np.random.default_rng(seed)
-    sets = {
-        "fit_real": _sample(os.path.join(data_root, "Validation", "Real"), n_fit, rng),
-        "fit_fake": _sample(os.path.join(data_root, "Validation", "Fake"), n_fit, rng),
-        "eval_real": _sample(os.path.join(data_root, "Test", "Real"), n_eval, rng),
-        "eval_fake": _sample(os.path.join(data_root, "Test", "Fake"), n_eval, rng),
-    }
-    feats = {}
-    for k, paths in sets.items():
-        print(f"Extracting features: {k} ({len(paths)} images)")
-        feats[k] = [f for f in _extract_parallel(paths, workers) if f is not None]
-        print(f"  faces analysed: {len(feats[k])}/{len(paths)}")
-
-    def column(rows, name):
-        return np.array([r[name] for r in rows if name in r], np.float64)
-
-    meta = {"threshold": SUSPICIOUS_THRESHOLD, "features": {}, "concepts": {}, "bottleneck": {},
-            "n_fit_real": len(feats["fit_real"]), "n_fit_fake": len(feats["fit_fake"]),
-            "n_eval_real": len(feats["eval_real"]), "n_eval_fake": len(feats["eval_fake"]),
-            "fit_split": "Validation", "eval_split": "Test"}
+def fit_targets(F_train, is_fake_train, path=TARGETS_PATH):
+    """
+    Fit the reference distributions on the TRAIN split only and save them.
+    F_train: (N, 14) raw features (NaN = missing / no face). is_fake_train: (N,) 0/1.
+    """
+    F = np.asarray(F_train, np.float64)
+    y = np.asarray(is_fake_train).astype(bool)
+    meta = {"threshold": SUSPICIOUS_THRESHOLD, "features": {}, "fit_split": "Train",
+            "provenance": LABEL_PROVENANCE,
+            "n_fit_real_with_face": int((~y & np.isfinite(F).any(1)).sum()),
+            "n_fit_fake_with_face": int((y & np.isfinite(F).any(1)).sum())}
     arrays = {}
-
-    all_features = [n for c in CONCEPT_FEATURES.values() for n in c]
-    for name in all_features:
-        r, f = column(feats["fit_real"], name), column(feats["fit_fake"], name)
+    for j, name in enumerate(FEATURE_NAMES):
+        col = F[:, j]
+        r, f = col[~y & np.isfinite(col)], col[y & np.isfinite(col)]
         auc = _auc(r, f)
         direction = 1.0 if auc >= 0.5 else -1.0
-        oriented_auc = max(auc, 1.0 - auc)
-        meta["features"][name] = {"direction": direction, "fit_auc": round(oriented_auc, 4),
-                                  "weight": max(oriented_auc - 0.5, 0.01)}
+        oriented = max(auc, 1.0 - auc)
+        meta["features"][name] = {"direction": direction, "train_auc": round(oriented, 4),
+                                  "weight": max(oriented - 0.5, 0.01)}
         arrays["ref_" + name] = np.sort(direction * r)
-        print(f"  {name:18s} fit AUC {oriented_auc:.3f} (direction {'+' if direction > 0 else '-'})")
 
-    # Temporary calibrator over the fit-set references to compute concept raw scores.
-    tmp = ConceptCalibrator.__new__(ConceptCalibrator)
-    tmp.meta = meta
-    tmp.feature_ref = {n: arrays["ref_" + n] for n in all_features}
+    cal = ConceptCalibrator.__new__(ConceptCalibrator)
+    cal.meta, cal.feature_ref, cal.concept_ref = meta, {n: arrays["ref_" + n] for n in FEATURE_NAMES}, {}
+    # concept raw-score references: computed with an identity concept_ref pass
+    real_rows = F[~y]
+    for cid in CONCEPT_IDS:
+        cols = [FEATURE_NAMES.index(n) for n in CONCEPT_FEATURES[cid]]
+        w = np.array([meta["features"][FEATURE_NAMES[c]]["weight"] for c in cols])
+        P = np.full((len(real_rows), len(cols)), np.nan)
+        for i, c in enumerate(cols):
+            ok = np.isfinite(real_rows[:, c])
+            P[ok, i] = _pct(cal.feature_ref[FEATURE_NAMES[c]], meta["features"][FEATURE_NAMES[c]]["direction"] * real_rows[ok, c])
+        mask = np.isfinite(P)
+        wsum = (mask * w).sum(1)
+        raw = np.nansum(np.where(mask, P, 0.0) * w, 1) / np.maximum(wsum, 1e-12)
+        arrays["cref_" + cid] = np.sort(raw[wsum > 0])
 
-    def raws(rows, cid):
-        vals = [tmp.concept_raw(cid, tmp.feature_percentiles(r)) for r in rows]
-        return np.array([np.nan if v is None else v for v in vals], np.float64)
-
-    for cid in CONCEPT_FEATURES:
-        arrays["cref_" + cid] = np.sort(raws(feats["fit_real"], cid)[~np.isnan(raws(feats["fit_real"], cid))])
-    tmp.concept_ref = {cid: arrays["cref_" + cid] for cid in CONCEPT_FEATURES}
-
-    def concept_matrix(rows):
-        return np.array([[np.nan if s["score"] is None else s["score"] for s in tmp.score(r).values()] for r in rows])
-
-    cids = list(CONCEPT_FEATURES)
-    Xr, Xf = concept_matrix(feats["fit_real"]), concept_matrix(feats["fit_fake"])
-    Er, Ef = concept_matrix(feats["eval_real"]), concept_matrix(feats["eval_fake"])
-
-    for j, cid in enumerate(cids):
-        er, ef = Er[:, j][~np.isnan(Er[:, j])], Ef[:, j][~np.isnan(Ef[:, j])]
-        fpr = float(np.mean(er >= SUSPICIOUS_THRESHOLD)) if len(er) else None
-        tpr = float(np.mean(ef >= SUSPICIOUS_THRESHOLD)) if len(ef) else None
-        meta["concepts"][cid] = {"eval_auc": round(_auc(er, ef), 4),
-                                 "eval_flag_rate_real": None if fpr is None else round(fpr, 4),
-                                 "eval_flag_rate_fake": None if tpr is None else round(tpr, 4)}
-        print(f"  concept {cid:9s} test AUC {meta['concepts'][cid]['eval_auc']:.3f} | "
-              f"flagged SUSPICIOUS: real {fpr:.1%}, fake {tpr:.1%}")
-
-    X = np.vstack([Xr, Xf])
-    y = np.concatenate([np.zeros(len(Xr)), np.ones(len(Xf))])
-    means = np.nanmean(X, 0)
-    X = np.where(np.isnan(X), means, X) / 100.0
-    lr = LogisticRegression(C=1.0, max_iter=1000).fit(X, y)
-    E = np.vstack([Er, Ef])
-    ey = np.concatenate([np.zeros(len(Er)), np.ones(len(Ef))])
-    E = np.where(np.isnan(E), means, E) / 100.0
-    p = lr.predict_proba(E)[:, 1]
-    meta["bottleneck"] = {
-        "weights": {cid: float(w) for cid, w in zip(cids, lr.coef_[0])},
-        "bias": float(lr.intercept_[0]),
-        "means": {cid: float(m) for cid, m in zip(cids, means)},
-        "eval_accuracy": round(float(np.mean((p >= 0.5) == ey)), 4),
-        "eval_auc": round(_auc(p[ey == 0], p[ey == 1]), 4),
-    }
-    print(f"  bottleneck weights {meta['bottleneck']['weights']} bias {meta['bottleneck']['bias']:.3f}")
-    print(f"  bottleneck test accuracy {meta['bottleneck']['eval_accuracy']:.3f}, AUC {meta['bottleneck']['eval_auc']:.3f}")
-
-    os.makedirs(os.path.dirname(CALIBRATION_PATH), exist_ok=True)
-    np.savez_compressed(CALIBRATION_PATH, meta=np.array(json.dumps(meta)), **arrays)
-    print(f"Saved {CALIBRATION_PATH}")
-
-
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Calibrate forensic concept scores against authentic images.")
-    ap.add_argument("--data", default=os.path.join(BASE_DIR, "Dataset"))
-    ap.add_argument("--n-fit", type=int, default=2000, help="images per class from Dataset/Validation")
-    ap.add_argument("--n-eval", type=int, default=1000, help="images per class from Dataset/Test")
-    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
-    args = ap.parse_args()
-    calibrate(args.data, args.n_fit, args.n_eval, args.workers)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    np.savez_compressed(path, meta=np.array(json.dumps(meta)), **arrays)
+    return ConceptCalibrator(path)

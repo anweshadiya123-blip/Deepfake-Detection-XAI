@@ -133,7 +133,7 @@
                 <div class="dashboard-card concepts-card">
                     <div class="card-header">
                         <h3><i class="fa-solid fa-cubes-stacked"></i> Concept Bottleneck Layer</h3>
-                        <span class="card-caption">Locality-Grounded Manipulation Indicators</span>
+                        <span class="card-caption">Trained CBM: predicted bottleneck values (separate model)</span>
                     </div>
 
                     <div class="concepts-list">
@@ -160,9 +160,14 @@
                         </div>
                         {% endfor %}
                     </div>
+                    {% if cf_confidence is not none %}
+                    <p class="concept-subtext concept-legend">
+                        <strong>CBM output:</strong> {{ cf_verdict }} ({{ cf_confidence }}%), computed only from the five values above. The detector's verdict at the top is independent of the CBM.
+                    </p>
+                    {% endif %}
                     {% if concept_threshold is not none %}
                     <p class="concept-subtext concept-legend">
-                        Score = percentile among authentic reference faces (higher = more unusual). SUSPICIOUS at &ge; {{ concept_threshold|round|int }}%. Indicators are hand-crafted image statistics, separate from the classifier's verdict.
+                        Values are predicted by the CBM from the detector's frozen image encoder. They are trained to match automatically measured forensic statistics, scored as percentiles among authentic training faces (higher = more unusual). These targets are not human-verified annotations. SUSPICIOUS at &ge; {{ concept_threshold|round|int }}%.
                     </p>
                     {% endif %}
                 </div>
@@ -194,8 +199,8 @@
 
                         <div class="leakage-metric-box">
                             <div class="metric-value {{ bottleneck_color }}">{{ '%s%%'|format(bottleneck_faithfulness) if bottleneck_faithfulness is not none else 'N/A' }}</div>
-                            <div class="metric-label">Bottleneck Purity</div>
-                            <div class="metric-hint">Linear CBM faithfulness to black-box output</div>
+                            <div class="metric-label">CBM&ndash;Detector Agreement</div>
+                            <div class="metric-hint">100% &minus; |P(FAKE) detector &minus; P(FAKE) CBM|</div>
                         </div>
                     </div>
 
@@ -213,7 +218,7 @@
                     </div>
 
                     <p class="intervention-intro">
-                        Adjust the concept scores to see how the concept bottleneck (a logistic model fitted on these scores) changes its verdict. The neural network is not re-run:
+                        Edit the CBM's bottleneck values to see how its task classifier, which reads only these five values, changes its verdict. The image encoder and the detector are not re-run. Reset restores the predicted values and the original CBM output:
                     </p>
 
                     <div class="intervention-sliders">
@@ -224,17 +229,17 @@
                                 <span class="slider-val" id="val_{{ cid }}">{{ concept.score }}%</span>
                             </div>
                             <input type="range" class="concept-slider" id="slider_{{ cid }}"
-                                   min="0" max="100" step="1" value="{{ concept.score }}"
+                                   min="0" max="100" step="0.1" value="{{ concept.score }}"
                                    data-concept="{{ cid }}" oninput="updateIntervention(this)">
                         </div>
                         {% else %}
-                        <p class="intervention-intro">No concept scores are available for this image, so there is nothing to adjust.</p>
+                        <p class="intervention-intro">The trained CBM is not available, so there is nothing to adjust.</p>
                         {% endfor %}
                     </div>
 
                     <!-- Live Counterfactual Output Pill -->
                     <div class="counterfactual-preview">
-                        <span class="cf-label">Simulated Counterfactual Verdict:</span>
+                        <span class="cf-label">CBM Verdict:</span>
                         <div class="cf-result-badge" id="cfBadge">
                             <span id="cfVerdictText">{{ cf_verdict }}</span>
                             (<span id="cfConfidenceText">{{ '%s%%'|format(cf_confidence) if cf_confidence is not none else 'N/A' }}</span>)
@@ -273,6 +278,8 @@
              {% for cid, concept in concepts.items() if concept.available %}
              data-init-{{ cid }}="{{ concept.score }}"
              {% endfor %}
+             data-init-verdict="{{ cf_verdict }}"
+             data-init-confidence="{{ cf_confidence if cf_confidence is not none else '' }}"
         ></div>
 
         {% endif %}
@@ -285,14 +292,14 @@
             <span class="close-modal" onclick="document.getElementById('aboutModal').style.display='none'">&times;</span>
             <h2><i class="fa-solid fa-brain"></i> Explainable AI in Deepfake Forensics</h2>
             
-            <h3>1. Locality-Based Concept Bottleneck Models (LCBM)</h3>
-            <p>Traditional deepfake detectors output a binary probability score without spatial or semantic explanations. A Concept Bottleneck Model routes the prediction through human-interpretable forensic concepts (e.g. eye asymmetry, boundary blending seams, mouth distortion, skin smoothing) grounded to local facial anatomy.</p>
+            <h3>1. Concept Bottleneck Model (CBM)</h3>
+            <p>Alongside the detector, a separately trained CBM routes its own REAL/FAKE prediction through five forensic concepts. The detector's frozen image encoder feeds five concept heads; their outputs form the bottleneck, and a task classifier sees only those five values. The concept heads were trained on automatically measured image statistics in landmark-placed facial regions, not on human annotations.</p>
             
             <h3>2. Concept Leakage</h3>
             <p>Concept leakage occurs when a model exploits hidden background shortcuts (watermarks, compression noise) rather than intended facial concepts. Our engine isolates spatial background leakage and measures locality faithfulness.</p>
             
             <h3>3. Counterfactual Interventions</h3>
-            <p>Forensic analysts can dynamically adjust concept sliders to test counterfactual hypotheses ("Would the image be classified as REAL if eye reflections were consistent?"), guaranteeing model accountability.</p>
+            <p>Editing a concept slider changes the bottleneck value that the CBM's task classifier receives, so you can test what-if questions ("Would the CBM say REAL if the skin score were lower?"). This changes the CBM's output only, never the detector's.</p>
         </div>
     </div>
 

@@ -1,21 +1,26 @@
 # DeepGuard: Explainable AI (XAI) Deepfake Detection System
-## Comprehensive Technical Documentation & Project Presentation Guide
+## Technical Documentation & Project Presentation Guide
 
 ---
 
-## 1. Project Overview & Elevator Pitch
+## 1. Project Overview
 
 ### What is the Project?
-**DeepGuard** is a state-of-the-art, interpretable **Deepfake Detection System** built on top of Google's **SigLIP (Sigmoid Loss for Language Image Pre-training) Vision Transformer (ViT)**. 
+**DeepGuard** is an interpretable **deepfake detection system**. It contains two models:
 
-### Why is it Different from Traditional Detectors?
-Most existing deepfake classifiers act as **black boxes**: they output a probability score (e.g., "94% Fake"), but provide **no reasoning** to support their decision. In critical forensic, legal, or journalistic applications, black-box decisions cannot be trusted. 
+1. **The detector** (primary): a fine-tuned **SigLIP Vision Transformer** (`SiglipForImageClassification`) that classifies a face image as REAL or FAKE.
+2. **A trained Concept Bottleneck Model (CBM)** (additional): a separate model that reads the detector's *frozen* image encoder, predicts five forensic concepts, and makes its own REAL/FAKE prediction **from those five values only**.
 
-DeepGuard solves this problem by integrating a **Locality-Based Concept Bottleneck Model (LCBM)** and **Concept Leakage Analysis**:
-1. **Verifiable Visual Proof**: Produces patch-level Grad-CAM heatmaps showing exact image regions driving the decision.
-2. **Forensic Concept Decomposition**: Breaks down the prediction into 5 canonical human-understandable forensic attributes (Boundary Seams, Eye Inconsistencies, Mouth Artifacts, Skin Smoothing, Lighting Incoherence).
-3. **Shortcut & Leakage Quantification**: Measures whether the model is making decisions based on genuine facial anomalies or relying on spurious background shortcuts (**Spatial Leakage Ratio**).
-4. **Interactive Counterfactual Interventions**: Allows human analysts to manipulate concept scores via real-time sliders to verify how individual forensic features affect the final classification.
+### Why add explanations?
+A detector that only outputs "94% Fake" gives no reasons. DeepGuard adds:
+
+1. **Grad-CAM heatmaps** on the ViT's 14×14 token grid, globally and inside detected facial regions.
+2. **SHAP and LIME** explanations of the same detector prediction, with a side-by-side comparison page and agreement metrics.
+3. **A concept bottleneck**: five forensic concepts (boundary, eyes, mouth, skin, lighting) through which the CBM routes its decision.
+4. **Spatial leakage analysis**: the share of Grad-CAM relevance that falls outside the detected face.
+5. **A Human Intervention Studio**: sliders that edit the CBM's five bottleneck values and show how its verdict responds.
+
+The detector's verdict is never changed by the CBM or by interventions.
 
 ---
 
@@ -23,50 +28,55 @@ DeepGuard solves this problem by integrating a **Locality-Based Concept Bottlene
 
 ```mermaid
 flowchart TD
-    A[Input Image] --> B[Hugging Face AutoImageProcessor (224x224)]
-    B --> C[SigLIP Vision Transformer Backbone]
-    C --> D[Final Transformer Encoder Layer (14x14 = 196 Patches)]
-    
-    D --> E[Logits Classification Layer]
-    E --> F[Raw Verdict: FAKE vs REAL]
-    
-    D --> G[ViT Gradient & Activation Hooks]
-    G --> H[Grad-CAM Token Relevance Map (14x14 Grid)]
-    
-    H --> I[Locality Spatial Priors / Masks]
-    I --> J1[Boundary & Seams]
-    I --> J2[Orbital & Ocular]
-    I --> J3[Perioral & Oral]
-    I --> J4[Dermal & Skin Texture]
-    I --> J5[Illumination & Lighting]
-    
-    H --> K[Background Mask]
-    K --> L[Concept Leakage & Locality Faithfulness Analysis]
-    
-    J1 & J2 & J3 & J4 & J5 --> M[Bottleneck Calibration]
-    M --> N[Interactive Counterfactual Intervention Engine]
-    
-    F & H & J1 & J2 & J3 & J4 & J5 & L & N --> O[Flask Web Dashboard (UI)]
+    A[Input image] --> B[AutoImageProcessor, 224x224]
+    B --> C[SigLIP vision encoder]
+    C --> D[Mean-pooled 768-d embedding]
+    D --> E[Detector classifier]
+    E --> F[Detector verdict: FAKE / REAL]
+
+    C --> G[Grad-CAM hooks, final encoder layer]
+    G --> H[14x14 token relevance map]
+
+    A --> Y[YuNet face + 5 landmarks]
+    Y --> R[Facial regions: boundary band, eyes, mouth, skin, surround]
+    R --> H2[Region heatmaps]
+    H --> H2
+    R --> L[Spatial leakage: relevance outside the face]
+    H --> L
+
+    D -. frozen, read-only .-> CH[CBM: 5 concept heads]
+    CH --> BN[Bottleneck: 5 concept values 0-100]
+    BN --> TH[CBM task head]
+    TH --> CV[CBM verdict]
+    BN --> IS[Human Intervention Studio]
+    IS --> TH
+
+    R --> M[Measured concept values, display only]
+
+    B --> S[SHAP / LIME on detector FAKE log-odds]
+
+    F & H2 & L & BN & CV & M & S --> UI[Flask dashboard + compare page]
 ```
 
 ---
 
 ## 3. Core Tech Stack & Libraries
 
-| Technology / Library | Version / Role | Why it was used |
+| Technology / Library | Role | Why it was used |
 | :--- | :--- | :--- |
-| **Python** | 3.10+ | Core language |
-| **PyTorch (`torch`)** | Deep Learning Engine | Dynamic computation graphs, GPU acceleration, custom forward/backward hooks |
-| **Hugging Face (`transformers`)** | ViT Model Zoo | Loaded pre-trained `SiglipForImageClassification` and image processors |
-| **PyTorch AMP (`torch.amp`)** | Mixed Precision (`autocast`, `GradScaler`) | Accelerates training by 2–3x and cuts VRAM usage in half using FP16 |
-| **OpenCV (`cv2`) & PIL** | Computer Vision / Image I/O | Color map thermal overlays (`COLORMAP_JET`, `COLORMAP_MAGMA`), bicubic upsampling |
-| **Scikit-Learn** | Evaluation Metrics | Accuracy, F1-score (weighted), Confusion Matrices, Classification Reports |
-| **Matplotlib & Seaborn** | Visualizations | Automated loss/accuracy curves and confusion matrix heatmaps |
-| **Flask & Jinja2** | Full-Stack Web Framework | Lightweight web server, multipart file uploads, JSON REST API for real-time interventions |
+| **Python** | Core language | The project's `.venv` uses Python 3.14 |
+| **PyTorch (`torch`)** | Deep learning engine | GPU acceleration, forward/backward hooks for Grad-CAM, CBM heads |
+| **Hugging Face (`transformers`)** | Model loading | `SiglipForImageClassification` and its image processor |
+| **PyTorch AMP (`torch.amp`)** | Mixed precision in `train2.py` | `autocast` and `GradScaler` to reduce memory use and speed up training |
+| **OpenCV (`cv2`) & PIL** | Computer vision / image I/O | YuNet face detector, image statistics, heatmap overlays |
+| **SHAP, LIME, scikit-image** | Model-agnostic explanations | Partition SHAP, LIME superpixels (quickshift) |
+| **scikit-learn, SciPy** | Evaluation | Accuracy, F1, AUC, confusion matrices, correlations |
+| **Matplotlib & Seaborn** | Visualisations | Training curves, confusion matrices, CBM evaluation plots |
+| **Flask & Jinja2** | Web framework | Upload UI, forensic report, JSON APIs for intervention and comparison |
 
 ---
 
-## 4. Key Files & Critical Code Deep-Dive
+## 4. Key Files & Code Walkthrough
 
 ### 1. `dataset1.py` — Data Pipeline & Preprocessing
 * **Purpose**: Custom PyTorch `Dataset` that crawls class subdirectories (`Fake/`, `Real/`) and applies the Vision Transformer's preprocessing pipeline.
@@ -123,104 +133,220 @@ scheduler.step()
 
 ---
 
-### 3. `xai_engine.py` — The Explainable AI & Forensic Engine
-This is the scientific core of the project. It contains four major modules:
+### 3. `forensic_features.py` — Facial Regions & Forensic Measurements
+* **Face and landmarks**: OpenCV's **YuNet** detector finds the largest face and five landmarks (two eye centres, nose tip, two mouth corners).
+* **Regions** are placed from those landmarks: inner face, a band along the face outline, the surrounding area, eye patches, a mouth patch, and cheek/forehead skin patches.
+* **14 classical image statistics** are measured inside the regions:
+
+  | Concept | Measured | Not analysed |
+  |---------|----------|--------------|
+  | Boundary | Seam sharpness, noise mismatch face vs. surroundings, colour discontinuity along the outline | Geometric warping |
+  | Eyes | Left/right asymmetry, corneal highlight mismatch, sharpness mismatch, ocular texture | Iris/pupil shape |
+  | Mouth | Lip-boundary edge strength, mouth texture vs. face | Teeth structure |
+  | Skin | High-frequency energy, FFT high-frequency ratio, noise level | — |
+  | Lighting | Shading direction and light-source colour, face vs. surroundings | Cast-shadow geometry |
+
+---
+
+### 4. `concept_calibration.py` — Automatic Concept Targets
+The dataset has **no concept annotations**, so the CBM is trained on **automatically derived weak labels**:
+
+1. Each measurement is converted to a percentile against **authentic Train images only**, oriented so that higher = more like the Train fakes.
+2. A concept's raw score is the mean of its feature percentiles, weighted by each feature's Train AUC.
+3. The concept score (0–100) is that raw score's percentile among authentic Train faces. A score of 90 means "more unusual than 90% of authentic training faces"; **SUSPICIOUS** is ≥ 90.
+
+Validation and Test are scored with the Train references, never refitted. The individual features are weak signals: their Train AUCs range from 0.507 to 0.638.
+
+> **Important:** these are measurements of image statistics, not human judgements that a region was manipulated.
+
+---
+
+### 5. `cbm_model.py`, `build_cbm_dataset.py`, `train_cbm.py`, `eval_cbm.py` — The Trained CBM
+
+#### Architecture
+```
+image → detector's SigLIP encoder (frozen) → 768-d mean-pooled embedding
+      → 5 concept heads (768→128→1 MLP each, sigmoid × 100)
+      → bottleneck [boundary, eyes, mouth, skin, lighting]
+      → task head (5→32→32→1 MLP) → P(FAKE)
+```
+* The embedding is exactly the vector the detector's own classifier reads (checked in code and in tests).
+* The detector is used under `torch.no_grad()`, and its weights are never passed to an optimiser.
+* **The task head's input is exactly five numbers**, so every CBM prediction goes through the bottleneck. Bottleneck values are rounded to 0.1 before the task head, so the values shown on the sliders reproduce the output exactly.
+
+#### Data build (`build_cbm_dataset.py`)
+1. Forensic features for all 190,335 images, in resumable chunks with a small worker pool. A face was found in 138,971 / 140,002 Train, 38,874 / 39,428 Validation and 10,374 / 10,905 Test images.
+2. Frozen-detector embeddings for every image, written to disk-backed arrays in `cbm_cache/`.
+3. Concept targets, with references fitted on Train only.
+
+#### Sequential training (`train_cbm.py`)
+1. **Concept heads** learn to predict the concept targets (masked MSE; images without a face are skipped for the concept loss). The REAL/FAKE label is not used in this stage.
+2. **Task head**: with the concept heads frozen, a linear and an MLP task head are trained on the *predicted* bottleneck values of Train. The one with the higher Validation AUC is kept: the MLP, at 0.818 vs 0.781.
+3. Splits: Train for fitting, Validation for early stopping and model selection, Test only in `eval_cbm.py`.
+
+Training takes about 1–1.5 minutes because only small heads are trained on cached vectors.
+
+---
+
+### 6. `xai_engine.py` — Explanation Engine
 
 #### A. Vision Transformer Grad-CAM (`compute_gradcam`)
-* Standard Grad-CAM was designed for CNN feature maps ($C \times H \times W$). SigLIP is a Vision Transformer operating on patch tokens ($196 \times 768$).
+* Standard Grad-CAM was designed for CNN feature maps ($C \times H \times W$). SigLIP operates on patch tokens ($196 \times 768$).
 * **How it works**:
-  1. Registers forward and full-backward hooks on the final encoder layer: `model.vision_model.encoder.layers[-1]`.
-  2. Extracts activation tensors $A \in \mathbb{R}^{196 \times 768}$ and backward gradient tensors $G \in \mathbb{R}^{196 \times 768}$ with respect to the target class (Class 0: Fake).
+  1. Registers forward and full-backward hooks on the final encoder layer, `model.vision_model.encoder.layers[-1]`.
+  2. Records activations $A \in \mathbb{R}^{196 \times 768}$ and gradients $G \in \mathbb{R}^{196 \times 768}$ of the FAKE logit (class 0).
   3. Computes token-wise relevance:
      $$R_i = \text{ReLU}\left( \sum_{d=1}^{768} A_{i,d} \cdot G_{i,d} \right)$$
-  4. Reshapes the 196 tokens into a spatial grid of $14 \times 14$ ($224 / 16 = 14$).
-  5. Min-max normalizes relevance between $0.0$ and $1.0$.
+  4. Reshapes the 196 tokens into a $14 \times 14$ grid ($224 / 16 = 14$) and min-max normalises it.
+* **Region heatmaps** multiply the relevance map by each facial region mask from `forensic_features.py`.
 
-#### B. Locality-Based Concept Bottleneck Model (LCBM)
-* Defines canonical spatial locality priors across the $14 \times 14$ grid matching facial anatomy:
-  - **Eyes & Orbit**: Upper-central zone (rows 3–7, cols 2–12).
-  - **Mouth & Perioral**: Lower-central zone (rows 8–12, cols 4–10).
-  - **Boundary & Seams**: Perimeter contour around the face.
-  - **Skin & Dermal**: Cheeks, forehead, and nose bridge.
-  - **Lighting & Illumination**: Global luminance consistency.
-* Computes concept relevance density:
-  $$\text{Density}_c = \frac{\sum (R \odot M_c)}{\sum M_c}$$
-* Converts densities into interpretable anomaly scores (0–100%) and determines whether each facial region exhibits artifacts.
+#### B. CBM concepts on the dashboard
+* For each upload, the engine runs the CBM on the detector's embedding. The concept panel shows each **CBM-predicted value** with its status (AUTHENTIC / SUSPICIOUS), the **automatically measured value** when a face is found, what was and wasn't measured, and the concept's Test-set R² and AUC.
+* The CBM's own verdict is shown separately from the detector's.
 
-#### C. Concept Leakage Analysis
-* **Problem**: Deepfake models often learn "shortcuts" (e.g., background blur, compression artifacts, watermark remnants) rather than facial tampering.
-* **Solution**: Measures attention allocated to background regions outside the facial mask:
-  $$\text{Spatial Leakage Ratio} = \frac{\sum (R \odot M_{\text{background}})}{\sum R}$$
-* **Locality Faithfulness**: $1.0 - \text{Spatial Leakage Ratio}$. If background leakage is $<18\%$, the model's decision is confirmed to be tightly grounded in facial anatomy.
+#### C. Spatial Leakage Analysis
+* **Question:** does the detector's Grad-CAM relevance fall on the face, or on the background?
+  $$\text{Spatial Leakage} = \frac{\sum (R \odot M_{\text{outside face}})}{\sum R}, \qquad \text{Locality Faithfulness} = 1 - \text{Spatial Leakage}$$
+* Rated low below 18%, moderate at 18–32% and elevated at 32% or more. This describes where the detector's relevance falls for one image. It does not prove what the model has learned in general.
+* **CBM–detector agreement** $= 100\% - |P_{\text{detector}}(\text{FAKE}) - P_{\text{CBM}}(\text{FAKE})|$.
 
-#### D. Counterfactual Human Intervention Engine (`intervene`)
-* Allows forensic analysts to adjust concept sliders (e.g., decreasing mouth artifacts or increasing boundary seams).
-* Computes the new probability directly through the calibrated linear bottleneck:
-  $$P(\text{Fake}) = \sigma\left( \beta_0 + \sum_{c} w_c \cdot s_c \right)$$
-* **Advantage**: Instantaneous re-calculation without re-running the full neural network forward/backward pass.
+#### D. Human Intervention Studio (`intervene`)
+* The sliders hold the CBM's five predicted bottleneck values. Moving a slider sends all five values to `POST /intervene`, which runs **only the CBM's task head**:
+  $$P_{\text{CBM}}(\text{Fake}) = \sigma\big(g(s_{\text{boundary}}, s_{\text{eyes}}, s_{\text{mouth}}, s_{\text{skin}}, s_{\text{lighting}})\big)$$
+  where $g$ is the trained 5→32→32→1 MLP.
+* The image encoder and the detector are not re-run, and the detector's verdict never changes.
+* **Reset** restores the predicted values and the stored baseline CBM output exactly. Requests still in flight when Reset is pressed are ignored.
 
 ---
 
-### 4. `app.py` — Web Application & API
-* **Flask Server**:
-  - `GET /`: Renders the upload UI (`templates/intro.html`).
-  - `POST /predict`: Accepts image upload, runs `xai_engine.explain()`, generates base64-encoded heatmaps, and renders the comprehensive forensic report.
-  - `POST /intervene`: JSON API receiving slider updates from the frontend and returning modified counterfactual predictions instantly.
-* **Memory Management**: Uses `map_location='cpu'` during checkpoint loading to avoid CUDA out-of-memory spikes before shifting to GPU.
+### 7. `explainers.py` — SHAP, LIME and the Comparison Page
+* Both explain the detector's **FAKE log-odds** on the exact 224×224 input it receives, using the single loaded model.
+* **SHAP**: Partition explainer with an OpenCV-inpainting masker; attributions add up to $f(x) - f(\text{fully masked})$.
+* **LIME**: quickshift superpixels, mean-colour masking, weighted ridge surrogate, fixed seed.
+* `/compare` shows detector Grad-CAM with the CBM's concepts and verdict, SHAP and LIME side by side, with Spearman correlation, top-10% IoU and each method's share of evidence on the face.
 
 ---
 
-## 5. Summary of Forensic Concepts Detected
+### 8. `app.py` — Web Application & API
+* `GET /`: upload page and forensic dashboard (`templates/intro.html`).
+* `POST /predict`: detector prediction, Grad-CAM, region heatmaps, leakage and the CBM forward pass.
+* `POST /intervene`: CBM task head on five submitted concept values; all five are required.
+* `GET/POST /compare`, `POST /api/explain/<cbm|shap|lime>`, `POST /api/agreement`: the comparison page.
+* If the CBM files are missing, the app still runs; only the CBM panel and the Intervention Studio are disabled.
+* The detector checkpoint is loaded with `map_location='cpu'` before moving to the GPU, to avoid memory spikes.
 
-| Concept | What it Detects in Deepfakes | Forensic Rationale |
+---
+
+## 5. Evaluation Results (Test split, 10,905 images)
+
+From `models/cbm/eval_report.json` and `models/cbm/variants/*/eval_report.json`. Test was not used for training or model selection.
+
+### REAL/FAKE classification
+
+| Model | Accuracy | F1 (FAKE) | AUC | Confusion matrix [[TN, FP], [FN, TP]] |
+|---|---|---|---|---|
+| Detector | 0.9392 | 0.9409 | 0.9878 | [[4960, 453], [210, 5282]] |
+| CBM (deployed) | 0.6909 | 0.6793 | 0.7672 | [[3964, 1449], [1922, 3570]] |
+
+The detector figures come from its fp32 outputs on the same Test images, cached during the CBM embedding pass.
+
+### Concept prediction (10,374 Test images with a face)
+
+| Concept | R² vs. measured value | AUC of measured concept | AUC of predicted concept |
+|---|---|---|---|
+| Boundary | 0.308 | 0.516 | 0.596 |
+| Eyes | 0.120 | 0.528 | 0.618 |
+| Mouth | 0.350 | 0.616 | 0.732 |
+| Skin | 0.484 | 0.542 | 0.570 |
+| Lighting | 0.418 | 0.514 | 0.498 |
+
+### Does the CBM really depend on its bottleneck?
+Yes. Shuffling all five concepts across images drops the CBM's AUC from 0.767 to 0.503, which is chance.
+
+### Concept leakage
+* Predicted concepts separate REAL from FAKE better than the measured ones (for example, mouth 0.732 vs 0.616).
+* The same task head reaches AUC 0.595 on the measured concepts but 0.767 on its own predicted concepts.
+* **Interpretation:** the concept heads read an embedding trained to separate real from fake (a linear probe on it reaches AUC 0.988). Part of the bottleneck is therefore detector-like evidence under concept names.
+
+### Mitigation experiment
+Projecting the detector's decision direction out of the embedding before the concept heads:
+* removed the excess signal from boundary and eyes,
+* increased it for skin,
+* left the probe AUC at 0.988,
+* changed R² by at most ±0.017,
+* lowered CBM AUC from 0.767 to 0.723.
+
+It did not reduce leakage overall, so the app keeps the unmitigated CBM. Both versions are saved in `models/cbm/variants/`.
+
+---
+
+## 6. The Five Concepts: What They Measure and Why
+
+| Concept | What is measured here | Forensic motivation |
 | :--- | :--- | :--- |
-| **Facial Boundary & Blending Seams** | Edge discontinuities, warping artifacts, Poisson boundary halos | Face-swap tools (DeepFaceLab, SimSwap) paste a generated face mask onto a host head, leaving blending seams along the perimeter. |
-| **Orbital & Ocular Inconsistencies** | Pupil distortion, asymmetric iris patterns, misaligned corneal specular highlights | Diffusion and GAN models struggle with consistent dual-eye specular reflections and precise round pupil morphology. |
-| **Perioral & Dental Irregularities** | Blurry teeth, unnatural lip boundaries, oral cavity artifacts | Speech-driven deepfakes (wav2lip, video re-enactment) synthesize the mouth region separately, often blurring individual teeth. |
-| **Dermal Texture & Smoothing** | Over-smoothed skin, loss of natural pores, high-frequency spectrum degradation | Generative upsamplers and autoencoders attenuate high-frequency skin textures, producing an overly polished or plastic appearance. |
-| **Illumination Incoherence** | Light direction mismatches between face and background | Synthetic faces often preserve the lighting direction of the source actor rather than matching the target scene lighting. |
+| **Facial Boundary & Blending Seams** | Sharpness, noise and colour continuity along the detected face outline | Face-swap pipelines paste a generated face onto a host head, which can leave seams along the outline. |
+| **Orbital & Ocular Inconsistencies** | Eye asymmetry, highlight positions, sharpness and texture of the eye patches | Generators can produce inconsistent eyes and reflections. Iris/pupil shape is *not* measured. |
+| **Perioral & Dental Irregularities** | Lip-edge strength and mouth texture relative to the face | Mouth regions are often synthesised or blended separately. Teeth are *not* analysed. |
+| **Dermal Texture & Frequency Smoothing** | High-frequency energy, spectral ratio and noise level of skin patches | Generative upsampling can smooth fine skin texture. |
+| **Illumination & Chromatic Incoherence** | Shading direction and light-source colour, face vs. surroundings | A pasted face may keep the lighting of its source. Cast shadows are *not* analysed. |
+
+The dataset does not say how its fakes were made, so motivations specific to face swaps may not apply to it. On this dataset the measured concepts are weak (Test AUC 0.51–0.62).
 
 ---
 
-## 6. How to Present This Project in a Viva / Interview / Review
+## 7. How to Present This Project
 
-### Recommended 3-Minute Presentation Script:
+### Suggested 3-Minute Script
 
-> **"Respected evaluators, today I present DeepGuard, an Explainable AI Deepfake Detection System.**
+> **"Today I present DeepGuard, an explainable deepfake detection system.**
 >
-> **The Problem:** Deepfakes have become photorealistic, yet existing detection systems are black boxes. They output a single confidence score with zero accountability. If a system classifies a politician or citizen as '95% Fake', we cannot tell if it detected genuine tampering or got fooled by background noise.
+> **The problem:** a detector that only outputs a probability gives no reasons, so we can't tell whether it looks at the face or at something else.
 >
-> **Our Solution:** DeepGuard pairs Google's SigLIP Vision Transformer with an Explainable AI engine. Instead of stopping at a prediction, DeepGuard explains **why** and **where** tampering occurred.
+> **The system:** a fine-tuned SigLIP Vision Transformer is the detector. Its test accuracy is 93.9% with AUC 0.988. Around it, we provide:
+> 1. **Grad-CAM on ViT tokens**, globally and inside landmark-placed facial regions, plus a spatial leakage score that measures how much relevance falls outside the face.
+> 2. **SHAP and LIME** on the same prediction, compared with agreement metrics.
+> 3. **A trained Concept Bottleneck Model**: the detector's frozen encoder feeds five concept heads, and a task classifier sees only those five values. The concepts are trained on automatically measured image statistics, because the dataset has no concept annotations.
+> 4. **A Human Intervention Studio**, where an analyst edits the five bottleneck values and watches the CBM's verdict respond.
 >
-> **Technical Novelty:**
-> 1. **Patch-Level Grad-CAM on ViT Tokens**: We extract gradient-weighted relevance maps across the 14x14 token grid from the final attention layer.
-> 2. **Locality-Based Concept Bottlenecks (LCBM)**: We ground attention to 5 facial regions: Boundary Seams, Eyes, Mouth, Skin Texture, and Lighting.
-> 3. **Concept Leakage Analysis**: We calculate the Spatial Leakage Ratio to prove the model is analyzing the face and not taking shortcuts from the background.
-> 4. **Human-in-the-Loop Counterfactual Studio**: Forensic investigators can adjust concept sliders in our dashboard to simulate 'what-if' scenarios in real time.
->
-> **Results:** We fine-tuned the model with Mixed Precision (AMP), gradient clipping, and early stopping, achieving high validation accuracy and transparent, legally defensible forensic reports."
+> **Honest results:** the CBM reaches AUC 0.767, much lower than the detector, and its decision really does depend on the bottleneck. But we found concept leakage: the predicted concepts carry REAL/FAKE information that the measured statistics don't. Removing the detector's decision direction moved that leakage between concepts instead of removing it, so we report it as a limitation."
 
 ---
 
-## 7. Common Viva / Q&A Questions & Model Answers
+## 8. Common Questions & Model Answers
 
-### Q1: Why did you choose a Vision Transformer (SigLIP) instead of a standard CNN like ResNet or EfficientNet?
-> **Answer:** CNNs have local receptive fields and rely on local convolution kernels. While good for edge detection, they struggle with global spatial consistency (like verifying if both eyes have matching specular light reflections). Vision Transformers utilize self-attention mechanisms, allowing tokens on opposite sides of the face to communicate directly. SigLIP is especially robust because it was pre-trained using sigmoid pairwise loss on large-scale datasets, providing rich visual representations for subtle generative artifacts.
+### Q1: Why a Vision Transformer (SigLIP) instead of a CNN?
+> **Answer:** A Vision Transformer's self-attention lets every image patch interact with every other one in each layer, which suits global consistency checks across the face. A pre-trained SigLIP image classifier was available as a starting point and was fine-tuned on our dataset. We did not run a controlled comparison against CNNs, so we don't claim it is better than one on this task.
 
-### Q2: How does Grad-CAM work on a Vision Transformer since there are no 2D convolution feature maps?
-> **Answer:** In a Vision Transformer, the input $224 \times 224$ image is divided into $16 \times 16$ patches, resulting in $14 \times 14 = 196$ tokens. In the final encoder block, each token has a 768-dimensional feature vector. We hook the forward activations ($196 \times 768$) and backward gradients ($196 \times 768$) with respect to the target class score. By calculating the dot product of activations and gradients and applying a ReLU activation, we get token-level importance scores. We then reshape this $196$-element vector back into a $14 \times 14$ 2D spatial grid and use bicubic interpolation to upsample it to the original image dimensions.
+### Q2: How does Grad-CAM work on a Vision Transformer without convolution feature maps?
+> **Answer:** The $224 \times 224$ image is split into $16 \times 16$ patches, giving $14 \times 14 = 196$ tokens of 768 dimensions each. We hook the final encoder layer's activations and gradients of the FAKE score, take their per-token dot product, apply ReLU, reshape to a $14 \times 14$ grid and upsample it to image size.
 
-### Q3: What is "Concept Leakage" and why is it dangerous?
-> **Answer:** In deepfake detection, models often succumb to **Clever Hans effects** or shortcut learning. For example, if fake training images were downloaded from YouTube and heavily compressed, the model might learn to detect video compression or background blur instead of facial manipulation. Concept Leakage measures the percentage of model saliency that falls into background areas outside the face. A low leakage ratio ($<18\%$) proves the model is faithful to facial anatomy rather than relying on background artifacts.
+### Q3: What is a Concept Bottleneck Model, and is yours a real one?
+> **Answer:** A CBM predicts intermediate, human-named concepts and makes its final prediction only from them. Ours is a sequential CBM: concept heads on the detector's frozen embedding, then a task head whose only input is the five concept values. Shuffling the concepts drops its AUC to chance, so the decision really goes through the bottleneck. It is an **additional** model; the detector's verdict does not depend on it.
 
-### Q4: How does the Human Intervention / Counterfactual feature work without retraining?
-> **Answer:** In our Concept Bottleneck architecture, the 5 concepts act as an intermediate linear layer between the deep visual features and the final classification:
-> $$P(\text{Fake}) = \text{Sigmoid}\left(\beta_0 + \sum w_c \cdot s_c\right)$$
-> When a forensic investigator moves the sliders on the web interface, the system directly updates the concept activation vector $s_c$ and recomputes the sigmoid function in a fraction of a millisecond. This enables instantaneous counterfactual testing ("If the mouth was natural, would this image still be classified as fake?").
+### Q4: Where do the concept labels come from?
+> **Answer:** The dataset has none, so we generate **weak labels automatically**. The YuNet face detector places regions, we measure 14 image statistics in them, and we score them as percentiles against authentic Train faces. These are measurements, not human annotations, and we label them that way in the code, the UI and the documentation.
 
-### Q5: What optimizations did you use during training in `train2.py`?
-> **Answer:** 
-> 1. **Mixed Precision (`torch.amp.autocast`)**: Reduces memory footprint and doubles compute throughput by running matrix multiplications in FP16.
-> 2. **AdamW with Warmup Linear Scheduler**: Prevents early divergence of pre-trained transformer weights by warming up learning rate for the first 10% of steps.
-> 3. **Gradient Norm Clipping (1.0)**: Stabilizes transformer backpropagation against gradient explosions.
-> 4. **Early Stopping & Model Checkpointing**: Monitors validation loss with a patience threshold to prevent overfitting.
+### Q5: What is concept leakage in your CBM?
+> **Answer:** It means the predicted concept values carry information the real concepts don't. Our predicted concepts separate REAL from FAKE better than the measured statistics: overall AUC 0.767 vs 0.595 for the same task head. That's because the concept heads read an embedding trained for real-vs-fake detection. We tried projecting out the detector's decision direction; it removed the excess for boundary and eyes but moved it to skin, and lowered the CBM's AUC. So we report leakage as a limitation.
+
+### Q6: What is spatial leakage on the dashboard?
+> **Answer:** It is a different measurement: the share of the detector's Grad-CAM relevance that falls outside the detected face for one image. A high value suggests the detector may be using background cues for that image. It's a per-image diagnostic, not proof about the model in general.
+
+### Q7: How does the Human Intervention Studio work without retraining?
+> **Answer:** The sliders hold the CBM's five bottleneck values. When they change, the server runs only the small trained task head on those five numbers, which takes milliseconds. Reset restores the predicted values and the original CBM output exactly. The detector is never re-run or changed, so interventions show the CBM's learned response, not a causal effect on the image.
+
+### Q8: What optimizations did you use in `train2.py`?
+> **Answer:**
+> 1. **Mixed precision (`torch.amp.autocast`)** to reduce memory use and speed up training on the GPU.
+> 2. **AdamW with a linear warmup scheduler** (10% warmup) to avoid early instability when fine-tuning pre-trained weights.
+> 3. **Gradient norm clipping (1.0)** to stabilise training.
+> 4. **Early stopping on validation loss** (patience 3), saving `best_checkpoint.pt`.
+
+### Q9: What are the main limitations?
+> **Answer:**
+> - No human concept annotations; the measured concepts are weak on this dataset.
+> - The CBM is far less accurate than the detector.
+> - Concept leakage in the CBM was not removed by the tested mitigation.
+> - Concept fidelity is moderate to low (R² 0.12–0.48).
+> - SHAP and LIME evaluate the detector on masked images it never saw in training.
+> - The dataset gives no information about how its fakes were generated.

@@ -68,15 +68,20 @@ function switchHeatmap(layerName) {
 }
 
 // -------------------------------------------------------------
-// Human Intervention Studio (Counterfactual Analysis)
+// Human Intervention Studio (trained CBM task head)
 // -------------------------------------------------------------
 let interventionTimeout = null;
+let interventionSeq = 0;   // responses older than the latest request (or a reset) are ignored
+
+function formatConcept(v) {
+    return Number(v).toFixed(1) + '%';
+}
 
 function updateIntervention(slider) {
     const conceptId = slider.getAttribute('data-concept');
     const valDisplay = document.getElementById('val_' + conceptId);
     if (valDisplay) {
-        valDisplay.innerText = slider.value + '%';
+        valDisplay.innerText = formatConcept(slider.value);
     }
 
     // Debounce API calls slightly for smooth UI
@@ -95,6 +100,7 @@ function sendInterventionRequest() {
         conceptValues[cid] = parseFloat(s.value);
     });
 
+    const seq = ++interventionSeq;
     fetch('/intervene', {
         method: 'POST',
         headers: {
@@ -104,8 +110,11 @@ function sendInterventionRequest() {
     })
     .then(res => res.json())
     .then(data => {
+        if (seq !== interventionSeq) return;  // superseded by a newer request or a reset
         if (data.success) {
             updateCounterfactualUI(data.verdict, data.confidence);
+        } else {
+            console.error("Intervention API error:", data.error);
         }
     })
     .catch(err => {
@@ -136,6 +145,10 @@ function resetIntervention() {
     const dataEl = document.getElementById('xaiData');
     if (!dataEl) return;
 
+    // Cancel any pending or in-flight intervention so it cannot overwrite the reset.
+    clearTimeout(interventionTimeout);
+    interventionSeq++;
+
     const sliders = document.querySelectorAll('.concept-slider');
     sliders.forEach(s => {
         const cid = s.getAttribute('data-concept');
@@ -144,12 +157,17 @@ function resetIntervention() {
             s.value = initVal;
             const valDisplay = document.getElementById('val_' + cid);
             if (valDisplay) {
-                valDisplay.innerText = initVal + '%';
+                valDisplay.innerText = formatConcept(initVal);
             }
         }
     });
 
-    sendInterventionRequest();
+    // Restore the original CBM output exactly as computed for the predicted bottleneck.
+    const v = dataEl.getAttribute('data-init-verdict');
+    const c = dataEl.getAttribute('data-init-confidence');
+    if (v && c) {
+        updateCounterfactualUI(v, c);
+    }
 }
 
 // Initialize on page load if dashboard is present

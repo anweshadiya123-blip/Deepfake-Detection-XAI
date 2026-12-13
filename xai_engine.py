@@ -2,16 +2,22 @@
 xai_engine.py - Explainable AI (XAI) Engine for Deepfake Detection System
 Implements:
 1. Vision Transformer Grad-CAM with patch relevance (14x14 SigLIP tokens)
-2. Region-grounded forensic concepts: a YuNet face detector places facial
-   regions from landmarks, classical image statistics are measured in each
-   region (forensic_features.py), and the measurements are scored against
-   authentic reference images (concept_calibration.py)
-3. Concept leakage: share of Grad-CAM relevance outside the detected face
-4. Region heatmap overlays
-5. Counterfactual intervention through a logistic concept bottleneck fitted on data
+2. A trained sequential Concept Bottleneck Model (cbm_model.py): the detector's
+   frozen vision encoder -> 5 concept heads -> explicit 5-value bottleneck ->
+   REAL/FAKE task head that reads only the bottleneck. It is an additional model;
+   the detector's own verdict is unchanged.
+3. Automatically measured concept targets for display next to the CBM's predictions:
+   a YuNet face detector places facial regions from landmarks, classical image
+   statistics are measured in each region (forensic_features.py) and scored against
+   authentic Train images (concept_calibration.py). Not human-verified ground truth.
+4. Concept leakage: share of Grad-CAM relevance outside the detected face
+5. Region heatmap overlays
+6. Human intervention: edited bottleneck values are passed through the CBM's task head
 """
 
 import io
+import os
+import json
 import base64
 import torch
 import torch.nn.functional as F
@@ -21,6 +27,7 @@ import cv2
 
 from forensic_features import FaceRegionAnalyzer, CONCEPT_FEATURES, NOT_ANALYZED
 from concept_calibration import ConceptCalibrator
+from cbm_model import load_cbm, extract_embedding, CONCEPT_IDS, CBM_DIR
 
 # Display metadata. Descriptions state only what is actually measured.
 FORENSIC_CONCEPTS = {
@@ -54,7 +61,7 @@ FORENSIC_CONCEPTS = {
 REGION_ZONES = {"boundary": "zone_boundary", "eyes": "zone_eyes", "mouth": "zone_mouth",
                 "skin": "zone_skin", "lighting": "zone_lighting"}
 
-WEAK_AUC = 0.55  # below this held-out AUC an indicator is labelled as having no reliable signal
+WEAK_AUC = 0.55  # below this Test AUC a concept is labelled as having no reliable REAL/FAKE signal
 
 
 class DeepfakeXAIEngine:
@@ -67,12 +74,26 @@ class DeepfakeXAIEngine:
             self.analyzer = None
             self.init_errors.append(str(e))
         try:
-            self.calibrator = ConceptCalibrator()
+            self.calibrator = ConceptCalibrator()  # measured targets, for display only
         except Exception as e:
             self.calibrator = None
             self.init_errors.append(str(e))
+        try:
+            self.cbm, self.cbm_meta = load_cbm()
+        except Exception as e:
+            self.cbm, self.cbm_meta = None, None
+            self.init_errors.append(str(e))
+        self.cbm_eval = None  # Test-set metrics written by eval_cbm.py (optional, for UI notes)
+        report = os.path.join(CBM_DIR, "eval_report.json")
+        if os.path.exists(report):
+            with open(report) as f:
+                self.cbm_eval = json.load(f)
         for err in self.init_errors:
             print(f"XAI engine warning: {err}")
+        if self.cbm is None:
+            print("XAI engine: the trained CBM is not available yet. The detector, Grad-CAM, heatmaps, leakage, "
+                  "SHAP and LIME still work; the CBM concept panel and Intervention Studio stay disabled until "
+                  "`python build_cbm_dataset.py` and `python train_cbm.py` have produced models/cbm/.")
 
     def _to_grid(self, mask):
         """Area-average an image-resolution mask onto the token grid (processor resizes to 224x224 without cropping)."""
@@ -166,9 +187,10 @@ class DeepfakeXAIEngine:
         Full forensic analysis of one image:
         - classifier verdict + Grad-CAM relevance
         - face detection and region-grounded forensic measurements
-        - concept scores relative to authentic reference images
+        - CBM: predicted concept bottleneck values and the CBM's own REAL/FAKE output
+        - measured concept targets (automatic, display only)
         - spatial leakage of relevance outside the detected face
-        - bottleneck probability and its agreement with the classifier
+        - agreement between the CBM and the detector
         """
         inputs = processor(images=pil_image, return_tensors="pt")
         pixel_values = inputs["pixel_values"].to(device)
@@ -193,23 +215,35 @@ class DeepfakeXAIEngine:
         else:
             analysis = self.analyzer.analyze(pil_image)
 
-        if self.calibrator is None:
-            scored = {cid: {"score": None, "features": {}} for cid in FORENSIC_CONCEPTS}
-            unavailable_reason = "Concept calibration missing (run concept_calibration.py)"
+        # CBM: frozen detector encoder -> concept heads -> bottleneck -> task head.
+        # extract_embedding() runs under no_grad and only reads the detector.
+        if self.cbm is not None:
+            emb = extract_embedding(model, pixel_values).cpu()
+            with torch.no_grad():
+                bottleneck, cbm_logit = self.cbm(emb)
+            bottleneck = bottleneck[0].numpy()
+            cbm_fake_prob = float(torch.sigmoid(cbm_logit)[0])
+            predicted = {cid: float(v) for cid, v in zip(CONCEPT_IDS, bottleneck)}
         else:
-            scored = self.calibrator.score(analysis["features"]) if analysis["face_found"] else \
-                {cid: {"score": None, "features": {}} for cid in FORENSIC_CONCEPTS}
-            unavailable_reason = analysis["reason"]
+            cbm_fake_prob, predicted = None, {}
+
+        if self.calibrator is not None and analysis["face_found"]:
+            measured = self.calibrator.score(analysis["features"])
+        else:
+            measured = {cid: None for cid in FORENSIC_CONCEPTS}
+        unavailable_reason = analysis["reason"] if self.calibrator is not None else \
+            "concept targets missing (run build_cbm_dataset.py)"
 
         regions = analysis.get("regions")
-        threshold = self.calibrator.threshold if self.calibrator else None
-        cal_concepts = self.calibrator.meta["concepts"] if self.calibrator else {}
+        threshold = self.calibrator.threshold if self.calibrator else 90.0
+        test_concepts = (self.cbm_eval or {}).get("concept_prediction", {})
 
         concept_results = {}
         for cid, meta in FORENSIC_CONCEPTS.items():
-            score = scored[cid]["score"]
-            used = [CONCEPT_FEATURES[cid][n] for n in scored[cid]["features"]]
-            auc = cal_concepts.get(cid, {}).get("eval_auc")
+            score = predicted.get(cid)
+            target = measured.get(cid)
+            used = list(CONCEPT_FEATURES[cid].values())
+            ev = test_concepts.get(cid, {})
 
             attention = None
             if regions is not None:
@@ -230,16 +264,21 @@ class DeepfakeXAIEngine:
 
             notes = []
             if score is None:
-                notes.append(f"Not scored: {unavailable_reason or 'no measurable features'}.")
+                notes.append("Not scored: the trained CBM is not available (run train_cbm.py).")
             else:
-                notes.append("Measured: " + "; ".join(used) + ".")
+                notes.append(f"CBM-predicted bottleneck value {score:.1f}.")
+            if target is not None:
+                notes.append(f"Automatically measured target {target:.1f} (not human-verified), from: " + "; ".join(used) + ".")
+            else:
+                notes.append(f"Measured target unavailable ({unavailable_reason or 'no measurable features'}).")
             if NOT_ANALYZED.get(cid):
                 notes.append(f"Not analysed: {NOT_ANALYZED[cid]}.")
-            if auc is not None:
-                reliability = "no reliable signal on held-out data" if round(auc, 2) < WEAK_AUC else "weak-to-moderate signal"
-                notes.append(f"Held-out AUC {auc:.2f} ({reliability}).")
+            auc = ev.get("label_auc_predicted")
+            if ev:
+                reliability = "no reliable REAL/FAKE signal" if round(auc, 2) < WEAK_AUC else "weak-to-moderate REAL/FAKE signal"
+                notes.append(f"Test set: prediction R\u00b2 {ev['r2']:.2f} vs. target; AUC {auc:.2f} ({reliability}).")
             if attention is not None:
-                notes.append(f"Model attention in region: {attention}%.")
+                notes.append(f"Detector attention in region: {attention}%.")
 
             concept_results[cid] = {
                 "name": meta["name"],
@@ -247,6 +286,7 @@ class DeepfakeXAIEngine:
                 "icon": meta["icon"],
                 "available": score is not None,
                 "score": None if score is None else round(score, 1),
+                "measured": None if target is None else round(target, 1),
                 "status": status,
                 "is_anomalous": bool(anomalous),
                 "eval_auc": auc,
@@ -291,11 +331,9 @@ class DeepfakeXAIEngine:
             leakage_details = f"Leakage needs a detected face to separate face from background ({unavailable_reason})."
 
         # -----------------------------------------------------------------
-        # 3. Bottleneck: fitted logistic model over concept scores
+        # 3. CBM output and its agreement with the detector
         # -----------------------------------------------------------------
-        concept_scores = {cid: c["score"] for cid, c in concept_results.items() if c["available"]}
-        if self.calibrator is not None and concept_scores:
-            cbm_fake_prob = self.calibrator.bottleneck_prob(concept_scores)
+        if cbm_fake_prob is not None:
             bottleneck_faithfulness = round((1.0 - abs(fake_prob - cbm_fake_prob)) * 100.0, 1)
             cf = self._verdict(cbm_fake_prob)
         else:
@@ -329,6 +367,8 @@ class DeepfakeXAIEngine:
             "bottleneck_color": bottleneck_color,
             "cf_verdict": cf["verdict"],
             "cf_confidence": cf["confidence"],
+            "cbm_fake_prob": None if cbm_fake_prob is None else round(cbm_fake_prob * 100.0, 2),
+            "cbm_concepts": {cid: c["score"] for cid, c in concept_results.items() if c["available"]},
         }
 
     @staticmethod
@@ -339,14 +379,17 @@ class DeepfakeXAIEngine:
 
     def intervene(self, concept_values):
         """
-        Human-in-the-loop concept intervention: re-evaluates the fitted logistic
-        bottleneck with user-adjusted concept scores (0-100). The neural network
-        is not re-run. Concepts that are not supplied use their fit-set mean.
+        Human-in-the-loop intervention on the CBM: the five (possibly edited) bottleneck
+        values go through the trained task head, which reads nothing else. The vision
+        encoder and the detector are not re-run. All five concepts must be supplied.
         """
-        if self.calibrator is None:
-            raise RuntimeError("Concept calibration missing (run concept_calibration.py)")
-        values = {cid: float(v) for cid, v in concept_values.items() if cid in FORENSIC_CONCEPTS}
-        fake_prob = self.calibrator.bottleneck_prob(values)
+        if self.cbm is None:
+            raise RuntimeError("Trained CBM not available (run build_cbm_dataset.py and train_cbm.py)")
+        missing = [cid for cid in CONCEPT_IDS if cid not in concept_values]
+        if missing:
+            raise ValueError(f"Missing concept values: {', '.join(missing)}")
+        values = {cid: float(np.clip(float(concept_values[cid]), 0.0, 100.0)) for cid in CONCEPT_IDS}
+        fake_prob = float(self.cbm.predict_from_concepts([[values[c] for c in CONCEPT_IDS]])[0])
         result = self._verdict(fake_prob)
         return {
             **result,

@@ -42,8 +42,8 @@ function consistencyRow(d) {
 function renderStats(method, d) {
     let html = consistencyRow(d);
     if (method === 'cbm') {
-        html += row('Bottleneck verdict', d.cbm_verdict);
-        html += row('Bottleneck purity', fmtPct(d.bottleneck_faithfulness, 1));
+        html += row('CBM verdict (separate model)', d.cbm_verdict + (d.cbm_fake_prob != null ? ' · P(FAKE) ' + fmtPct(d.cbm_fake_prob, 2) : ''));
+        html += row('CBM–detector agreement', fmtPct(d.bottleneck_faithfulness, 1));
         html += row('Spatial leakage', fmtPct(d.spatial_leakage, 1));
         html += '<div class="stat-concepts">' + d.concepts.map(c => {
             const cls = !c.available ? 'badge-unavailable' : (c.status === 'SUSPICIOUS' ? 'badge-anomalous' : 'badge-nominal');

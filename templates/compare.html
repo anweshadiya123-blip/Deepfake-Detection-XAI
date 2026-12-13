@@ -93,7 +93,7 @@
             <!-- Three method columns -->
             <div class="compare-grid">
                 {% for key, title, icon, caption in [
-                    ('cbm', 'CBM + Grad-CAM', 'fa-cubes-stacked', 'Existing method: concept bottleneck with token-level Grad-CAM'),
+                    ('cbm', 'CBM + Grad-CAM', 'fa-cubes-stacked', 'Detector Grad-CAM, plus the trained CBM&#39;s predicted concepts and verdict'),
                     ('shap', 'SHAP', 'fa-chart-simple', 'Partition explainer, inpainting masker'),
                     ('lime', 'LIME', 'fa-puzzle-piece', 'Quickshift superpixels, local ridge model')] %}
                 <div class="dashboard-card compare-card" id="card-{{ key }}">
