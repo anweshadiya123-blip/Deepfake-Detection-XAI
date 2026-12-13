@@ -74,6 +74,8 @@ def main(weights, log_path, prefix):
         log = json.load(f)
     hist = log["history"]
     kind = log["meta"]["task_kind"]
+    variant = {"none": "unmitigated", "remove-detector-direction": "mitigated: detector direction removed"}.get(
+        log["meta"].get("leakage_mitigation", "none"), log["meta"].get("leakage_mitigation"))
     concept = [h for h in hist if h["stage"] == "concept"]
     task_logged = [h for h in hist if h["stage"] == f"task_{kind}"]
 
@@ -114,7 +116,7 @@ def main(weights, log_path, prefix):
     ax.axvline(best_t, color="#888", ls="--", lw=1, label=f"kept (epoch {best_t})")
     ax.set_title(f"Stage 2: task head ({kind}) on predicted concepts (BCE)")
     ax.set_xlabel("epoch"); ax.set_ylabel("BCE loss"); ax.legend(); ax.grid(alpha=0.3)
-    fig.suptitle("CBM training loss (logged during train_cbm.py)")
+    fig.suptitle(f"CBM training loss ({variant}; logged during train_cbm.py)")
     fig.tight_layout()
     loss_path = os.path.join(BASE_DIR, "plots", f"{prefix}loss_curve.png")
     fig.savefig(loss_path, dpi=120); plt.close(fig)
@@ -128,7 +130,7 @@ def main(weights, log_path, prefix):
     ax.plot([h["epoch"] for h in replay], [100 * h["train_acc"] for h in replay], label="train", color="#3b6ea8")
     ax.plot([h["epoch"] for h in replay], [100 * h["val_acc"] for h in replay], label="validation", color="#d9822b")
     ax.axvline(best_t, color="#888", ls="--", lw=1, label=f"kept (epoch {best_t})")
-    ax.set_title(f"CBM task head ({kind}) REAL/FAKE accuracy")
+    ax.set_title(f"CBM task head ({kind}) REAL/FAKE accuracy\n({variant})")
     ax.set_xlabel("epoch"); ax.set_ylabel("accuracy (%)"); ax.legend(); ax.grid(alpha=0.3)
     fig.tight_layout()
     acc_path = os.path.join(BASE_DIR, "plots", f"{prefix}accuracy_curve.png")
